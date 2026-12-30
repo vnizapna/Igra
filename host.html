@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ихняя игра — экран ведущего</title>
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/gh/davidshimjs/qrcodejs/qrcode.min.js"></script>
+<script src="questions.js"></script>
+<style>
+:root{--bg:#12142a;--panel:#1c1f3f;--acc:#ffd54a;--acc2:#4fc3f7;--bad:#ff5252;--ok:#66bb6a}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:#fff;font-family:'Segoe UI',Arial,sans-serif;min-height:100vh}
+header{padding:10px 20px;background:var(--panel);display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+header h1{font-size:22px;color:var(--acc)}
+.code{font-size:26px;font-weight:bold;color:var(--acc2);letter-spacing:2px}
+#scores{display:flex;gap:10px;flex-wrap:wrap;margin-left:auto}
+.chip{background:#2a2f5e;border-radius:20px;padding:4px 14px;font-size:16px}
+.chip b{color:var(--acc)}
+main{padding:14px 20px 40px}
+button{font-family:inherit;cursor:pointer;border:none;border-radius:10px;font-size:16px;padding:10px 18px;background:#2a2f5e;color:#fff;transition:.15s}
+button:hover{background:#3a3f7e}
+button.primary{background:var(--acc);color:#222;font-weight:bold;font-size:18px}
+button.danger{background:var(--bad);color:#fff}
+button.ok{background:var(--ok);color:#fff}
+button:disabled{opacity:.35;cursor:default}
+.board{display:grid;gap:6px;margin:14px 0}
+.board .row{display:grid;grid-template-columns:200px repeat(6,1fr);gap:6px}
+.board .tname{background:var(--panel);border-radius:8px;padding:8px;font-size:15px;display:flex;align-items:center;text-align:left}
+.cell{background:#2a2f5e;border-radius:8px;padding:8px;font-size:20px;font-weight:bold;color:var(--acc);border:2px solid transparent}
+.cell:hover{border-color:var(--acc)}
+.cell.used{background:#191b33;color:#555;font-size:12px;padding:4px;pointer-events:none}
+.cell.mine{border-color:var(--acc2);box-shadow:0 0 10px var(--acc2)}
+.qtext{font-size:34px;line-height:1.3;margin:20px 0;text-align:center;min-height:120px}
+.ans{text-align:center;font-size:28px;color:var(--ok);margin:10px 0}
+.tagline{text-align:center;font-size:18px;margin:8px 0}
+.cat{color:#ff8af0}.auc{color:var(--acc2)}.sp{color:var(--acc)}
+.timer{font-size:52px;font-weight:bold;text-align:center;color:var(--acc)}
+.timer.low{color:var(--bad)}
+.tools{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:14px 0}
+.buzzline{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin:10px 0}
+.buzz{padding:10px 20px;border-radius:12px;background:#2a2f5e;font-size:18px}
+.buzz.hit{background:var(--acc);color:#222;font-weight:bold;transform:scale(1.1)}
+.buzz.tried{opacity:.3}
+input,select{font-family:inherit;font-size:17px;padding:9px 12px;border-radius:8px;border:2px solid #3a3f7e;background:#12142a;color:#fff;width:100%}
+label{display:block;margin:12px 0 4px;color:var(--acc2);font-size:15px}
+.card{background:var(--panel);border-radius:14px;padding:16px 20px;max-width:900px;margin:0 auto}
+.rules{font-size:15px;line-height:1.6;color:#cfd3ff;margin-top:10px}
+.rules b{color:var(--acc)}
+.bigcode{font-size:64px;font-weight:bold;text-align:center;color:var(--acc2);letter-spacing:6px;margin:10px 0}
+.center{text-align:center}
+.qr{background:#fff;display:inline-block;padding:10px;border-radius:8px;margin:8px auto}
+.winner{font-size:44px;text-align:center;color:var(--acc);margin:30px 0}
+.standing{font-size:24px;text-align:center;line-height:2}
+.standing .top{color:var(--acc);font-weight:bold}
+</style>
+</head><body>
+<header>
+  <h1>🎮 Ихняя игра</h1>
+  <div>Код комнаты: <span class="code" id="roomcode">—</span></div>
+  <div id="scores"></div>
+</header>
+<main id="main"></main>
+<script>
+const VALS=[100,200,300,400,500,600];
+const CAT_CHANCE=0.12, AUC_CHANCE=0.12;
+let peer=null, conns=new Map(), players=new Map(), order=[];
+let phase='lobby', chooser=null, q=null, tried=new Set(), buzzes=[], answering=null;
+let bids=new Map(), bidOrder=[], used=new Map(), speedDone=false, speedQ=null;
+let timeLeft=0, tick=null, needAllBid=true, chosenCell=null;
+
+const $=s=>document.querySelector(s);
+function norm(s){return (s||'').toLowerCase().replace(/ё/g,'е').replace(/[^a-zа-я0-9]/gi,'').trim()}
+function check(input,ans){
+  const a=norm(input);
+  return ans.split('/').map(norm).some(v=>v===a||(v.length>3&&a.length>3&&(v.includes(a)||a.includes(v))));
+}
+function say(t){try{if(window.speechSynthesis){const u=new SpeechSynthesisUtterance(t);u.lang='ru-RU';u.rate=0.95;speechSynthesis.cancel();speechSynthesis.speak(u)}}catch(e){}}
+function beep(n,f){n=n||1;f=f||880;try{const ctx=beep.ctx||(beep.ctx=new (window.AudioContext||window.webkitAudioContext)());let t=ctx.currentTime;for(let i=0;i<n;i++){const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=f;o.connect(g);g.connect(ctx.destination);g.gain.setValueAtTime(0.25,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.25);o.start(t);o.stop(t+0.25);t+=0.35}}catch(e){}}
+
+/* ---------- сеть ---------- */
+function startHost(){
+  const code=Math.random().toString(36).slice(2,6).toUpperCase();
+  try{peer=new Peer('svyaz-quiz-'+code,{debug:0})}catch(e){alert('Не удалось загрузить библиотеку PeerJS. Проверьте интернет.');return}
+  peer.on('open',()=>{ $('#roomcode').textContent=code; renderLobby(code); });
+  peer.on('error',e=>{ if((''+e).indexOf('taken')>-1){peer.destroy();startHost();} });
+  peer.on('connection',c=>{
+    c.on('data',m=>onMsg(c,m));
+    c.on('close',()=>{conns.delete(c.peer);broadcast()});
+  });
+}
+function sendTo(id,m){const c=conns.get(id);if(c&&c.open)c.send(m)}
+function broadcast(){const s=snapshot();conns.forEach(c=>{if(c.open)c.send({type:'state',s:s})});render()}
+
+function snapshot(){
+  const ps=[...players.entries()].map(([id,p])=>({id:id,name:p.name,score:p.score,online:conns.has(id)}));
+  return {
+    phase:phase, chooser:chooser,
+    players:ps, order:order.slice(),
+    q:q?{theme:q.theme,value:q.value,cat:!!q.cat,auction:!!q.auction,speed:!!q.speed,
+        text:q.text,showAns:phase==='reveal',ans:(phase==='reveal')?q.ans:null}:null,
+    open:phase==='buzz', tried:[...tried], answering:answering,
+    answeringName:answering?players.get(answering).name:null,
+    timeLeft:timeLeft, used:[...used.entries()],
+    bidsInfo:phase==='auction'?{count:bids.size,meDone:null,needed:players.size}:{}
+  };
+}
+function onMsg(c,m){
+  if(!m)return;
+  if(m.type==='join'){
+    if(players.size>=15){sendTo(c.peer,{type:'full'});return}
+    if(!players.has(c.peer)){
+      players.set(c.peer,{name:(m.name||'Игрок').slice(0,15),score:0});
+      order.push(c.peer);
+    }
+    conns.set(c.peer,c);
+    beep(1,660);
+    broadcast();
+  }
+  else if(m.type==='buzz'){
+    if(phase==='buzz'&&!tried.has(c.peer)&&buzzes.length===0&&players.has(c.peer)){
+      buzzes.push(c.peer); answering=c.peer; phase='answer'; timeLeft=30;
+      beep(2,1200); broadcast();
+    }
+  }
+  else if(m.type==='answer'){
+    if(phase==='answer'&&c.peer===answering){
+      if(check(m.text,q.ans)) applyCorrect(); else applyWrong(c.peer);
+    }
+  }
+  else if(m.type==='bid'){
+    if(phase==='auction'&&!bids.has(c.peer)&&players.has(c.peer)){
+      let v=Math.max(0,Math.min(Math.floor(+m.amount||0),players.get(c.peer).score));
+      bids.set(c.peer,v); bidOrder.push(c.peer); beep(1,700);
+      const active=[...players.keys()].filter(id=>conns.has(id));
+      if(active.every(id=>bids.has(id))) resolveAuction();
+      else broadcast();
+    }
+  }
+  else if(m.type==='pick'){
+    const key=m.theme+'_'+m.value;
+    if(phase==='select'&&!used.has(key)&&(c.peer===chooser||chooser===null||!conns.has(chooser))){
+      startQuestion(m.theme,m.value);
+    }
+  }
+}
+
+/* ---------- логика игры ---------- */
+function startGame(){
+  if(players.size<1){alert('Нужен хотя бы один игрок');return}
+  speedQ=SPEED[Math.floor(Math.random()*SPEED.length)];
+  q={theme:'Разминка',value:100,text:speedQ.q,ans:speedQ.a,speed:true,cat:false,auction:false};
+  tried=new Set(); buzzes=[]; answering=null; chooser=null;
+  phase='read'; timeLeft=0;
+  broadcast(); startRead();
+}
+function startQuestion(ti,qi){
+  const t=THEMES[ti], it=t.questions[qi];
+  q={theme:t.name,ti:ti,qi:qi,value:VALS[qi],text:it.q,ans:it.a,speed:false,cat:false,auction:false};
+  const r=Math.random();
+  if(r<CAT_CHANCE)q.cat=true;
+  else if(r<CAT_CHANCE+AUC_CHANCE)q.auction=true;
+  used.set(ti+'_'+qi,q.cat?'cat':(q.auction?'auc':'ok'));
+  tried=new Set(); buzzes=[]; bids=new Map(); bidOrder=[]; answering=null; chosenCell=null;
+  if(q.auction){phase='auction';timeLeft=15;broadcast();say('Аукцион! Делайте ставки!')}
+  else{phase='read';timeLeft=0;broadcast();startRead()}
+}
+function startRead(){
+  render();
+  const txt=(q.cat?'Кот в мешке, стоимость удвоена! ':'')+q.text;
+  try{
+    if(window.speechSynthesis){
+      const u=new SpeechSynthesisUtterance(txt);u.lang='ru-RU';u.rate=0.95;
+      u.onend=()=>{if(phase==='read')openBuzz()};
+      speechSynthesis.cancel();speechSynthesis.speak(u);
+    }
+  }catch(e){}
+}
+function openBuzz(){if(phase!=='read')return;phase='buzz';timeLeft=20;beep(1,990);broadcast()}
+function applyCorrect(){
+  const p=players.get(answering);
+  const stake=q.speed?100:(q.cat?q.value*2:(q.auction?bids.get(answering):q.value));
+  p.score+=stake;
+  chooser=answering; if(q.speed)speedDone=true;
+  beep(3,1100);
+  reveal(true);
+}
+function applyWrong(id){
+  const p=players.get(id);
+  const stake=q.speed?100:(q.cat?q.value*2:(q.auction?bids.get(id):q.value));
+  p.score-=stake;
+  tried.add(id);
+  if(q.auction){reveal(false);return}
+  const can=[...players.keys()].filter(x=>!tried.has(x));
+  if(can.length===0){reveal(false);return}
+  answering=null; phase='buzz'; timeLeft=20; beep(1,220); broadcast();
+}
+function reveal(none){
+  phase='reveal'; clearInterval(tick);
+  if(none&&q.auction){
+    const best=[...bids.entries()].filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]||bidOrder.indexOf(a[0])-bidOrder.indexOf(b[0]));
+    if(best.length){answering=best[0][0];phase='answer';timeLeft=30;beep(2,1000);broadcast();return}
+  }
+  broadcast();
+  const tail=q.cat?'Кот в мешке! ':'';
+  say(phase==='reveal'? tail+(none?'Никто не ответил. Правильный ответ: ':'Правильный ответ: ')+q.ans : '');
+}
+function nextQuestion(){
+  answering=null;
+  if(used.size>=THEMES.length*VALS.length){phase='over';broadcast();return}
+  phase='select'; broadcast();
+}
+function resolveAuction(){
+  clearInterval(tick);
+  const best=[...bids.entries()].filter(([,v])=>v>0).sort((a,b)=>b[1]-a[1]||bidOrder.indexOf(a[0])-bidOrder.indexOf(b[0]));
+  if(best.length){answering=best[0][0];phase='answer';timeLeft=30;beep(2,1000)}
+  else{reveal(false);return}
+  broadcast();
+}
+function onTimeout(){
+  if(phase==='answer'){
+    answering=null; phase='buzz'; timeLeft=20; beep(3,220); broadcast();
+  } else if(phase==='buzz'){
+    reveal(true);
+  } else if(phase==='auction'){
+    resolveAuction();
+  }
+}
+function startTimer(){
+  clearInterval(tick);
+  tick=setInterval(()=>{
+    if(timeLeft>0){timeLeft--;
+      if(timeLeft<=3&&timeLeft>0)beep(1,500);
+      if(timeLeft<=0){onTimeout();return}
+      broadcast();
+    }
+  },1000);
+}
+function setOpen(){ if(phase==='read'){openBuzz()} if(phase==='buzz'||phase==='answer'||phase==='auction')startTimer(); }
+
+/* ---------- отрисовка ---------- */
+function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function renderScores(){
+  const el=$('#scores');
+  el.innerHTML=[...players.values()].sort((a,b)=>b.score-a.score)
+    .map(p=>'<span class="chip">'+esc(p.name)+': <b>'+p.score+'</b></span>').join('');
+}
+function renderLobby(code){
+  renderScores();
+  const isHttp=location.protocol.startsWith('http');
+  let qr='';
+  if(isHttp&&window.QRCode){
+    const url=location.href.split('#')[0].replace(/(?:host|index)\.html.*$/,'')+'player.html#'+code;
+    qr='<div class="qr" id="qrbox"></div>';
+  }
+  $('#main').innerHTML='<div class="card center">'+
+    '<div class="rules">Игроки подключаются со своих телефонов: откройте <b>player.html</b> (можно отправить файл в мессенджере) и введите код комнаты, либо отсканируйте QR-код.</div>'+
+    '<div class="bigcode">'+code+'</div>'+qr+
+    '<div id="plist" class="tagline"></div>'+
+    '<p><button class="primary" onclick="startGame()">Начать игру</button></p>'+
+    '<div class="rules center"><b>Правила:</b> первый вопрос — на скорость, победитель выбирает тему.<br>'+
+    'Дальше темой всегда выбирает тот, кто верно ответил на предыдущий.<br>'+
+    'Неверный ответ: −стоимость вопроса, вопрос уходит остальным.<br>'+
+    'Иногда попадаются <span class="cat">Кот в мешке (×2, угадавший выбирает тему)</span> и <span class="auc">Аукцион (ставки до своего счёта)</span>.</div></div>';
+  if(isHttp&&window.QRCode){
+    const url=location.href.split('#')[0].replace(/(?:host|index)\.html.*$/,'')+'player.html#'+code;
+    try{new QRCode($('#qrbox'),{text:url,width:180,height:180})}catch(e){}
+  }
+  updatePlist();
+  if(q)setInterval(()=>updatePlist(),2000);
+}
+function updatePlist(){
+  const el=$('#plist');if(!el)return;
+  el.textContent=players.size?('Игроки ('+players.size+'/15): '+[...players.values()].map(p=>p.name).join(', ')):'Пока никого — ждём игроков…';
+}
+function render(){
+  renderScores();
+  const m=$('#main'); if(!m)return;
+  if(phase==='lobby'){if($('#roomcode').textContent!=='—')updatePlist();return}
+  if(phase==='over'){
+    const st=[...players.values()].sort((a,b)=>b.score-a.score);
+    m.innerHTML='<div class="winner">🏆 Победитель: '+esc(st[0]?st[0].name:'—')+'</div>'+
+      '<div class="standing">'+st.map((p,i)=>(i+1)+'. '+esc(p.name)+' — '+p.score).join('<br>')+'</div>'+
+      '<p class="center"><button class="primary" onclick="location.reload()">Новая игра</button></p>';
+    return;
+  }
+  if(phase==='select'){
+    const ch=chooser?players.get(chooser):null;
+    m.innerHTML='<div class="card"><div class="tagline center">Выбирает: <b style="color:var(--acc)">'+(ch?esc(ch.name):'ведущий')+'</b>'+
+      ' — кликните по ячейке на этом экране или на телефоне игрока</div>'+boardHtml()+'</div>';
+    return;
+  }
+  if(phase==='read'||phase==='buzz'||phase==='answer'||phase==='auction'){
+    const tags=[];
+    if(q.cat)tags.push('<span class="cat">🐈 Кот в мешке — стоит '+q.value*2+'</span>');
+    if(q.auction)tags.push('<span class="auc">🔨 Аукцион</span>');
+    if(q.speed)tags.push('<span class="sp">⚡ Разминка</span>');
+    let mid='';
+    if(phase==='read')mid='<div class="tagline">Читаем вопрос… кнопки откроются автоматически</div>';
+    if(phase==='buzz')mid='<div class="buzzline" id="buzzline"></div><div class="tagline">Ждём, кто нажмёт первым…</div>';
+    if(phase==='answer')mid='<div class="tagline center">Отвечает: <b style="color:var(--acc)">'+esc(players.get(answering)?players.get(answering).name:'—')+'</b></div><div class="buzzline" id="buzzline"></div>';
+    if(phase==='auction')mid='<div class="tagline center">Ставки сделали: '+bids.size+' из '+players.size+'</div><div class="buzzline" id="buzzline"></div>';
+    m.innerHTML='<div class="card center">'+
+      '<div class="tagline">'+esc(q.theme)+' — <b>'+q.value+'</b> '+tags.join(' ')+'</div>'+
+      '<div class="qtext">'+esc(q.text)+'</div>'+
+      mid+
+      (phase==='reveal'?'':'<div class="timer'+(timeLeft<=5?' low':'')+'">'+(timeLeft>0?timeLeft:'')+'</div>')+
+      '<div class="tools">'+
+        (phase==='read'?'<button class="primary" onclick="openBuzz()">Открыть кнопки</button>':'')+
+        (phase==='buzz'||phase==='answer'?'<button class="ok" onclick="if(phase===\'answer\')applyCorrect()">✓ Верно</button>':'')+
+        (phase==='answer'?'<button class="danger" onclick="applyWrong(answering)">✗ Неверно</button>':'')+
+        (phase!=='reveal'?'<button onclick="reveal(false)">Показать ответ</button>':'')+
+        (phase==='reveal'?'<button class="primary" onclick="nextQuestion()">Следующий вопрос →</button>':'')+
+      '</div></div>';
+    if(phase==='buzz'||phase==='answer'||phase==='auction')startTimer();
+    renderBuzzline();
+  }
+}
+function renderBuzzline(){
+  const el=$('#buzzline'); if(!el)return;
+  el.innerHTML=order.map(id=>{
+    const p=players.get(id); if(!p)return '';
+    let cls='buzz',t=esc(p.name);
+    if(tried.has(id)){cls+=' tried';t='✗ '+t}
+    if(id===answering){cls+=' hit';t='🎤 '+t}
+    return '<span class="'+cls+'">'+t+'</span>';
+  }).join('');
+}
+function boardHtml(){
+  let h='<div class="board">';
+  THEMES.forEach((t,i)=>{
+    h+='<div class="row"><div class="tname">'+esc(t.name)+'</div>';
+    VALS.forEach((v,j)=>{
+      const key=i+'_'+j;
+      if(used.has(key)){
+        const info=used.get(key);
+        const mark=info==='cat'?'🐈':(info==='auc'?'🔨':'·');
+        h+='<div class="cell used">'+mark+' '+(info==='cat'?(v*2):v)+(info==='auc'?' аукц.':'')+'</div>';
+      } else {
+        const mine=chooser&&players.get(chooser);
+        h+='<div class="cell" onclick="pickCell('+i+','+j+')">'+v+'</div>';
+      }
+    });
+    h+='</div>';
+  });
+  return h+'</div>';
+}
+function pickCell(i,j){ if(phase!=='select')return; startQuestion(i,j); }
+
+window.addEventListener('load',()=>{ if(typeof Peer==='undefined')$('#roomcode').textContent='нет сети'; });
+startHost();
+</script>
+</body></html>
