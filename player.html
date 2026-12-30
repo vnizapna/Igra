@@ -1,134 +1,242 @@
-<!doctype html>
-<html lang="ru"><head>
+<!DOCTYPE html>
+<html lang="ru">
+<head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>Ихняя игра — игрок</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="questions.js"></script>
 <style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:#12142a;color:#fff;font-family:'Segoe UI',Arial,sans-serif;min-height:100vh;padding:14px;font-size:18px}
-h2{color:#ffd54a;text-align:center;font-size:24px}
-.card{background:#1c1f3f;border-radius:14px;padding:16px;max-width:520px;margin:12px auto}
-input{font-family:inherit;font-size:22px;padding:12px;border-radius:10px;border:2px solid #3a3f7e;background:#12142a;color:#fff;width:100%}
-button{font-family:inherit;cursor:pointer;border:none;border-radius:12px;padding:14px;font-size:18px;background:#2a2f5e;color:#fff;width:100%;margin-top:10px}
-button.primary{background:#ffd54a;color:#222;font-weight:bold}
-.buzzbtn{background:#e53935;color:#fff;font-size:34px;font-weight:bold;padding:26px;border-radius:20px;margin-top:14px}
-.buzzbtn:disabled{background:#4a3a3a;color:#888}
-.buzzbtn.hit{background:#43a047}
-.theme{margin:8px 0}
-.theme .t{color:#ffd54a;font-weight:bold;margin-bottom:4px}
-.theme .vals{display:flex;gap:6px;flex-wrap:wrap}
-.theme .vals button{width:auto;flex:1;min-width:70px;margin:0;padding:10px 6px;font-size:16px}
-.st{color:#4fc3f7;text-align:center;margin:6px 0}
-.qtext{font-size:24px;line-height:1.4;margin:8px 0}
-.ans{text-align:center;font-size:20px;color:#66bb6a}
-.scores{font-size:16px;line-height:1.8}
-.scores b{color:#ffd54a}
-.chip{background:#2a2f5e;border-radius:16px;padding:3px 12px;display:inline-block;margin:2px}
-.big{font-size:26px;text-align:center;color:#ffd54a;font-weight:bold}
-</style></head><body>
-<h2 id="ttl">🎮 Ихняя игра</h2>
+ body{font-family:Arial,Helvetica,sans-serif;background:#101426;color:#fff;margin:0;padding:12px}
+ #errbar{display:none;background:#c0392b;color:#fff;padding:8px;position:fixed;top:0;left:0;right:0;z-index:99;font-size:14px}
+ h1{color:#ffd54a;font-size:24px}
+ input{font-size:20px;padding:12px;border-radius:8px;border:1px solid #4a5a99;background:#1a2038;color:#fff;width:100%;box-sizing:border-box;margin:6px 0}
+ button{font-size:18px;padding:12px 18px;border-radius:10px;border:0;background:#2e6fdb;color:#fff;cursor:pointer;margin:4px 2px}
+ button:disabled{background:#555;color:#aaa}
+ #buzz{font-size:28px;font-weight:bold;background:#c0392b;padding:26px;width:100%;box-sizing:border-box;border-radius:16px;margin-top:14px}
+ #buzz:active{background:#e74c3c}
+ #buzz:disabled{background:#4a2030;color:#777}
+ .tbar{height:14px;background:#1a2038;border-radius:8px;overflow:hidden;margin:8px 0}
+ #tfill{height:100%;background:#27ae60;width:100%;transition:width .9s linear}
+ #qtext{font-size:22px;line-height:1.35;margin:10px 0}
+ .small{color:#889;font-size:14px}
+ table{border-collapse:collapse;font-size:16px;width:100%}
+ td{padding:4px 8px;border-bottom:1px solid #2a3560}
+ .me{color:#ffd54a;font-weight:bold}
+ #pause{display:none;position:fixed;inset:0;background:rgba(10,14,30,.92);z-index:50;color:#ffd54a;font-size:34px;display:flex;align-items:center;justify-content:center}
+</style>
+</head>
+<body>
+<div id="errbar"></div>
+<div id="pause" style="display:none">⏸ ПАУЗА</div>
+<h1>Ихняя игра</h1>
 <div id="main"></div>
 <script>
-let peer=null,conn=null,myId=null,lastState=null;
-const $=s=>document.querySelector(s);
-function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+(function(){
+'use strict';
+function showErr(m){var b=document.getElementById('errbar');b.style.display='block';b.textContent='Ошибка: '+m;}
+window.addEventListener('error',function(e){showErr(e.message);});
 
-function renderJoin(err){
-  const hash=location.hash.replace('#','');
-  $('#main').innerHTML='<div class="card">'+
-    (err?'<div class="st" style="color:#ff5252">'+esc(err)+'</div>':'')+
-    '<label>Ваше имя</label><input id="nm" maxlength="15" placeholder="Имя">'+
-    '<label>Код комнаты</label><input id="cd" maxlength="4" value="'+esc(hash)+'" placeholder="Например, А7К2">'+
-    '<button class="primary" onclick="join()">Подключиться</button>'+
-    '<div class="st">Имя и код вам скажет ведущий (или отсканируйте QR-код с экрана игры).</div></div>';
-}
-function join(){
-  const nm=($('#nm').value||'Игрок').trim().slice(0,15);
-  const cd=($('#cd').value||'').trim().toUpperCase();
-  if(!cd){renderJoin('Введите код комнаты');return}
-  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd+'')+'…</div>';
-  try{peer=new Peer({debug:0})}catch(e){renderJoin('Нет библиотеки PeerJS — проверьте интернет');return}
-  peer.on('open',id=>{
-    myId=id;
-    conn=peer.connect('svyaz-quiz-'+cd,{reliable:true});
-    conn.on('open',()=>{conn.send({type:'join',name:nm})});
-    conn.on('data',onData);
-    conn.on('close',()=>{renderJoin('Соединение потеряно. Обновите страницу и введите код ещё раз')});
-    setTimeout(()=>{if(!conn||!conn.open)renderJoin('Не удалось подключиться. Проверьте код комнаты и интернет')},8000);
-  });
-  peer.on('error',e=>{renderJoin('Ошибка соединения: код комнаты неверный или нет интернета')});
-}
-function onData(m){
-  if(!m)return;
-  if(m.type==='full'){renderJoin('В комнате уже 15 игроков — больше нельзя');return}
-  if(m.type==='state'){lastState=m.s;render(m.s)}
-}
-function send(m){if(conn&&conn.open)conn.send(m)}
+/* звук (как у ведущего) */
+var actx=null;
+function ctx(){ if(!actx){try{actx=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}} return actx; }
+function tone(f,s,d,t,v){ var c=ctx(); if(!c)return; var o=c.createOscillator(),g=c.createGain();
+ o.type=t||'sine'; o.frequency.value=f; g.gain.setValueAtTime(v||0.2,c.currentTime+s);
+ g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+s+d); o.connect(g); g.connect(c.destination);
+ o.start(c.currentTime+s); o.stop(c.currentTime+s+d+0.05); }
+function fanfare(){ [523,659,784,1047].forEach(function(f,i){tone(f,i*0.13,0.35,'triangle',0.25);}); tone(1047,0.55,0.7,'triangle',0.3); }
+function sadSound(){ [330,277,220].forEach(function(f,i){tone(f,i*0.22,0.3,'sine',0.22);}); }
+function fartSound(){ var c=ctx(); if(!c)return; var o=c.createOscillator(),g=c.createGain();
+ o.type='sawtooth'; o.frequency.setValueAtTime(90,c.currentTime);
+ for(var t=0;t<6;t++){o.frequency.linearRampToValueAtTime(55+Math.random()*60,c.currentTime+0.12*t+0.06);}
+ g.gain.setValueAtTime(0.28,c.currentTime); g.gain.exponentialRampToValueAtTime(0.001,c.currentTime+0.8);
+ o.connect(g);g.connect(c.destination); o.start();o.stop(c.currentTime+0.85); }
+function buzzUp(){ tone(660,0,0.1,'square',0.2); tone(880,0.12,0.15,'square',0.2); }
+function playSnd(k){ if(k==='win')fanfare(); else if(k==='fart')fartSound(); else if(k==='sad')sadSound(); else if(k==='buzz')buzzUp(); }
 
-function render(s){
-  const me=s.players.find(p=>p.id===myId);
-  if(!me){$('#main').innerHTML='<div class="card st">Ждём подтверждения…</div>';return}
-  let h='<div class="card"><div class="scores">Счёт: <b>'+me.score+'</b> &nbsp; ';
-  h+=s.players.slice().sort((a,b)=>b.score-a.score).map(p=>'<span class="chip">'+esc(p.name)+': <b>'+p.score+'</b></span>').join(' ');
-  h+='</div></div>';
-  if(s.phase==='over'){
-    const st=s.players.slice().sort((a,b)=>b.score-a.score);
-    h+='<div class="card"><div class="big">🏆 Победитель: '+esc(st[0]?st[0].name:'—')+'</div>'+
-       st.map((p,i)=>'<div style="text-align:center;font-size:20px;margin:6px">'+(i+1)+'. '+esc(p.name)+' — '+p.score+'</div>').join('')+'</div>';
-    $('#main').innerHTML=h;return;
-  }
-  if(s.phase==='lobby'){h+='<div class="card st">Вы в комнате! Ждём, когда ведущий начнёт игру…</div>'}
-  if(s.phase==='select'){
-    const ch=s.players.find(p=>p.id===s.chooser);
-    if(s.chooser===myId){
-      h+='<div class="card"><div class="big">Ваш ход — выбирайте вопрос!</div>';
-      THEMES.forEach((t,i)=>{h+='<div class="theme"><div class="t">'+esc(t.name)+'</div><div class="vals">';
-        [100,200,300,400,500,600].forEach((v,j)=>{
-          const usedKey=s.used.find(u=>u[0]===i+'_'+j);
-          if(usedKey)h+='<button disabled>'+v+'</button>';
-          else h+='<button class="primary" onclick="send({type:\'pick\',theme:'+i+',value:'+j+'})">'+v+'</button>';
-        });
-        h+='</div></div>';});
-      h+='</div>';
-    } else {
-      h+='<div class="card st">Тему выбирает: <b>'+esc(ch?ch.name:'ведущий')+'</b></div>';
-    }
-  }
-  if(s.q){
-    const tags=s.q.cat?' 🐈×2':(s.q.auction?' 🔨':'');
-    h+='<div class="card"><div class="st">'+esc(s.q.theme)+' — <b>'+s.q.value+'</b>'+tags+'</div>';
-    if(s.phase==='reveal'&&s.q.showAns){
-      h+='<div class="qtext">'+esc(s.q.text)+'</div><div class="ans">Ответ: <b>'+esc(s.q.ans)+'</b></div>';
-    } else {
-      h+='<div class="qtext">'+esc(s.q.text)+'</div>';
-    }
-    if(s.phase==='auction'){
-      if(s.phase==='auction'){
-        h+='<input id="bid" type="number" inputmode="numeric" placeholder="Ваша ставка (у вас '+me.score+')" min="0" max="'+me.score+'">'+
-           '<button class="primary" onclick="send({type:\'bid\',amount:+document.getElementById(\'bid\').value||0})">Сделать ставку</button>'+
-           '<div class="st">Ставку сделали: '+ (s.bidsInfo?s.bidsInfo.count:0) +' из '+s.players.length+'</div>';
-      }
-    }
-    if(s.phase==='buzz'||s.phase==='answer'){
-      const isAns=s.answering===myId;
-      if(isAns){
-        h+='<input id="ans" placeholder="Ваш ответ…" autocomplete="off"><button class="primary" onclick="submitAns()">Ответить</button>';
-      } else {
-        h+='<button class="buzzbtn" onclick="send({type:\'buzz\'})" '+(s.open&&!s.tried.includes(myId)?'':'disabled')+'>ОТВЕЧАЮ!</button>';
-      }
-      if(s.timeLeft>0)h+='<div class="st">⏱ '+s.timeLeft+' сек</div>';
-    }
-    if(s.phase==='read')h+='<div class="st">Ведущий читает вопрос…</div>';
-    if(s.tried.includes(myId)&&s.phase==='buzz')h+='<div class="st" style="color:#ff5252">Вы уже пробовали ответить на этот вопрос</div>';
-    h+='</div>';
-  }
-  $('#main').innerHTML=h;
+var params=new URLSearchParams(location.search);
+var code=params.get('c')||'';
+var name='';
+var peer=null, conn=null, myId='';
+var snap=null, connected=false;
+var myAnswer='', myBet='';
+
+function send(o){ if(conn){try{conn.send(o);}catch(e){}} }
+function connect(){
+ try{ peer=new Peer(); }catch(e){ showErr(e.message); return; }
+ peer.on('open',function(id){
+  myId=id;
+  conn=peer.connect('igrah-'+code);
+  conn.on('open',function(){ connected=true; send({t:'join',name:name}); render(); });
+  conn.on('data',onData);
+  conn.on('close',function(){ connected=false; render(); });
+  conn.on('error',function(){ connected=false; render(); });
+ });
+ peer.on('error',function(e){ showErr('Сеть: '+e.type); });
 }
-function submitAns(){const v=$('#ans')?$('#ans').value:'';if(v.trim())send({type:'answer',text:v.trim()})}
-window.addEventListener('load',()=>{
-  if(typeof Peer==='undefined'){renderJoin('Не загрузилась библиотека PeerJS. Проверьте интернет и обновите страницу');return}
-  renderJoin();
-});
+function onData(d){
+ if(!d||!d.t)return;
+ if(d.t==='snap'){ snap=d; render(); }
+ else if(d.t==='sound'){ playSnd(d.kind); }
+ else if(d.t==='full'){ showErr('В комнате уже 15 игроков. Ведущий, расширить лимит?'); }
+ else if(d.t==='welcome'){ render(); }
+}
+function esc(s){return (''+(s||'')).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function barHtml(){
+ var t=snap?snap.timer:0, m=snap?snap.timerMax:1;
+ var w=m>0?Math.max(0,Math.round(100*t/m)):0;
+ return '<div class="tbar"><div id="tfill" style="width:'+w+'%;background:'+(t<=5?'#c0392b':'#27ae60')+'"></div></div>';
+}
+function me(){ return (snap&&snap.scores||[]).find(function(p){return p.id===myId;}); }
+function render(){
+ var m=document.getElementById('main');
+ var h='';
+ if(!connected){ h+=entryForm(); m.innerHTML=h; bindEntry(); return; }
+ if(!snap){ h+='<p>Соединение…</p>'; m.innerHTML=h; return; }
+ document.getElementById('pause').style.display=snap.paused?'flex':'none';
+ var mm=me();
+ var s=snap.phase;
+ var isPicker=snap.pickerId===myId;
+ var isBuzzer=snap.buzzerId===myId;
+ var inFinal=snap.final&&snap.final.players.indexOf(myId)>=0;
+ h+='<p class="small">Вы: <b>'+esc(name)+'</b> — счёт: <b class="me">'+(mm?mm.s:0)+'</b></p>';
+ if(s==='lobby'){
+  h+='<h2>Ждём начала игры…</h2>';
+  h+='<table>'+(snap.scores||[]).map(function(p){return '<tr'+(p.id===myId?' class="me"':'')+'><td>'+esc(p.n)+'</td><td>'+p.s+'</td></tr>';}).join('')+'</table>';
+  h+='<p class="small">Как только ведущий нажмёт «Начать разминку», здесь появится вопрос.</p>';
+ }
+ else if(s==='warmup'||s==='question'){
+  h+='<div class="small">'+esc(snap.topic||'Разминка')+(snap.val?' — '+snap.val+' баллов':'')+(snap.cat?' 🐈':'')+(snap.auction?' 🔨':'')+'</div>';
+  h+='<div id="qtext">'+esc(snap.qText)+'</div>';
+  h+=barHtml();
+  if(snap.buzzerName&&!isBuzzer) h+='<p>Кнопку нажал(а): <b>'+esc(snap.buzzerName)+'</b></p>';
+  h+='<button id="buzz" '+(snap.buzzOpen?'':'disabled')+'>ОТВЕЧАЮ!</button>';
+ }
+ else if(s==='auction'){
+  h+='<div class="small">'+esc(snap.topic)+' — '+snap.val+' баллов 🔨 АУКЦИОН</div>';
+  h+='<div id="qtext">'+esc(snap.qText)+'</div>';
+  h+=barHtml();
+  if(snap.betOpen){
+   h+='<label>Ваша ставка (не больше '+(mm?mm.s:0)+'):</label>';
+   h+='<input id="betIn" type="number" min="0" max="'+(mm?mm.s:0)+'" value="'+esc(myBet)+'">';
+   h+='<button id="betBtn">Поставить</button>';
+  } else { h+='<p>Ставки приняты. Отвечает победитель торгов.</p>'; }
+  h+='<table>'+Object.keys(snap.bets||{}).map(function(id){
+   var p=(snap.scores||[]).find(function(x){return x.id===id;});
+   return p?'<tr><td>'+esc(p.n)+'</td><td>'+snap.bets[id]+'</td></tr>':'';
+  }).join('')+'</table>';
+ }
+ else if(s==='answer'){
+  h+='<div class="small">'+esc(snap.topic)+' — '+snap.val+' баллов</div>';
+  h+='<div id="qtext">'+esc(snap.qText)+'</div>';
+  h+=barHtml();
+  if(isBuzzer){
+   h+='<label>Ваш ответ:</label><input id="ansIn" value="'+esc(myAnswer)+'" autocomplete="off">';
+   h+='<button id="ansBtn">Отправить ответ</button>';
+  } else {
+   h+='<p>Отвечает <b>'+esc(snap.buzzerName||'')+'</b>…</p>';
+  }
+ }
+ else if(s==='reveal'){
+  h+='<div id="qtext">'+esc(snap.qText)+'</div>';
+  h+='<p style="color:#7fd8ff">Правильный ответ: <b>'+esc(snap.answer||'')+'</b></p>';
+  if(snap.answeredBy) h+='<p class="small">Пытался(лась): '+esc(snap.answeredBy)+' — «'+esc(snap.answeredText||'')+'»</p>';
+ }
+ else if(s==='pick'){
+  if(isPicker){
+   h+='<h2 style="color:#ffd54a">Выбирайте тему!</h2>';
+   TOPICS.forEach(function(tp,t){
+    h+='<p class="small" style="margin:8px 0 2px"><b style="color:#7fd8ff">'+esc(tp.name)+'</b></p>';
+    for(var i=0;i<tp.questions.length;i++){
+     var u=(snap.used||[]).indexOf(t+'-'+i)>=0;
+     var val=100*(i+1);
+     h+='<button class="pickBtn" data-t="'+t+'" data-q="'+i+'" '+(u?'disabled':'')+'>'+(u?'✕':val)+'</button>';
+    }
+   });
+  } else {
+   h+='<h2>Выбирает <b>'+esc(pickerName())+'</b>…</h2>';
+   h+='<p class="small">Подготовьтесь — скоро новый вопрос.</p>';
+  }
+ }
+ else if(s==='finalbet'){
+  h+='<h2 style="color:#ffd54a">🏁 ФИНАЛ! Делайте ставки</h2>';
+  h+='<p>Трое лидеров ставят баллы (не больше счёта). Все остальные — болельщики.</p>';
+  h+=barHtml();
+  if(inFinal){
+   h+='<label>Ваша ставка (не больше '+(mm?mm.s:0)+'):</label>';
+   h+='<input id="betIn" type="number" min="0" max="'+(mm?mm.s:0)+'" value="'+esc(myBet)+'">';
+   h+='<button id="betBtn">Поставить</button>';
+  }
+  h+='<table>'+Object.keys(snap.final.bets||{}).map(function(id){
+   var p=(snap.scores||[]).find(function(x){return x.id===id;});
+   return p?'<tr><td>'+esc(p.n)+'</td><td>'+snap.final.bets[id]+'</td></tr>':'';
+  }).join('')+'</table>';
+ }
+ else if(s==='finalanswer'){
+  h+='<h2 style="color:#ffd54a">🏁 ФИНАЛЬНЫЙ ВОПРОС</h2>';
+  h+='<div id="qtext">'+esc(snap.final.qText)+'</div>';
+  h+=barHtml();
+  if(inFinal){
+   h+='<label>Ваш ответ:</label><input id="ansIn" value="'+esc(myAnswer)+'" autocomplete="off">';
+   h+='<button id="ansBtn">Отправить ответ</button>';
+  } else { h+='<p class="small">Наблюдаем за финалистами…</p>'; }
+ }
+ else if(s==='finaljudge'){
+  h+='<h2>Ведущий судит финал…</h2>';
+ }
+ else if(s==='over'){
+  h+='<h2 style="color:#ffd54a">Игра окончена!</h2>';
+  if(snap.winner) h+='<p>Победитель: <b class="me">'+esc(snap.winner)+'</b></p>';
+  h+='<table>'+(snap.scores||[]).slice().sort(function(a,b){return b.s-a.s;}).map(function(p){
+   return '<tr'+(p.id===myId?' class="me"':'')+'><td>'+esc(p.n)+'</td><td>'+p.s+'</td></tr>';}).join('')+'</table>';
+  h+='<p class="small">Ждите, пока ведущий начнёт новую игру.</p>';
+ }
+ m.innerHTML=h;
+ bind();
+}
+function pickerName(){
+ var p=(snap.scores||[]).find(function(x){return x.id===snap.pickerId;});
+ return p?p.n:'';
+}
+function entryForm(){
+ var h='<h2>Вход в игру</h2>';
+ h+='<label>Ваше имя:</label><input id="nameIn" value="'+esc(name)+'" maxlength="18">';
+ if(!code) h+='<label>Код комнаты (4 знака):</label><input id="codeIn" value="" maxlength="4" style="text-transform:uppercase">';
+ h+='<button id="goBtn">Войти в игру</button>';
+ if(!connected&&name) h+='<p class="small">Соединение с комнатой '+esc(code)+'… если долго — проверьте код и интернет.</p>';
+ return h;
+}
+function bind(){
+ var g=function(id){return document.getElementById(id);};
+ var el;
+ if(el=g('buzz')) el.onclick=function(){ send({t:'buzz'}); };
+ if(el=g('ansBtn')) el.onclick=function(){ var v=g('ansIn').value.trim(); if(!v)return; send({t:'answer',text:v}); myAnswer=''; };
+ var ai=g('ansIn');
+ if(ai) ai.oninput=function(){ myAnswer=ai.value; };
+ var bi=g('betIn');
+ if(bi) bi.oninput=function(){ myBet=bi.value; };
+ if(el=g('betBtn')) el.onclick=function(){ var v=parseInt(g('betIn').value,10); if(isNaN(v))v=0; send({t:'bet',amount:v}); };
+ document.querySelectorAll('.pickBtn').forEach(function(b){
+  b.onclick=function(){ send({t:'pick',ti:+b.getAttribute('data-t'),qi:+b.getAttribute('data-q')}); };
+ });
+}
+function bindEntry(){
+ var g=function(id){return document.getElementById(id);};
+ var el;
+ if(el=g('goBtn')) el.onclick=function(){
+  name=g('nameIn').value.trim().slice(0,18);
+  if(!name){ showErr('Введите имя'); return; }
+  var ci=g('codeIn');
+  if(ci){ code=ci.value.trim().toUpperCase(); if(code.length<3){ showErr('Введите код комнаты с экрана ведущего'); return; } }
+  connect();
+ };
+ var ni=g('nameIn');
+ if(ni) ni.onkeydown=function(e){ if(e.key==='Enter'){ var b=g('goBtn'); if(b)b.click(); } };
+ var ci=g('codeIn');
+ if(ci) ci.onkeydown=function(e){ if(e.key==='Enter'){ var b=g('goBtn'); if(b)b.click(); } };
+}
+render();
+})();
 </script>
-</body></html>
+</body>
+</html>
