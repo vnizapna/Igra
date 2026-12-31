@@ -3,8 +3,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Ихняя игра — экран ведущего</title>
-<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://cdn.jsdelivr.net/gh/davidshimjs/qrcodejs/qrcode.min.js"></script>
 <script src="questions.js"></script>
 <style>
 :root{--bg:#12142a;--panel:#1c1f3f;--acc:#ffd54a;--acc2:#4fc3f7;--bad:#ff5252;--ok:#66bb6a}
@@ -16,6 +14,8 @@ header h1{font-size:22px;color:var(--acc)}
 #scores{display:flex;gap:10px;flex-wrap:wrap;margin-left:auto}
 .chip{background:#2a2f5e;border-radius:20px;padding:4px 14px;font-size:16px}
 .chip b{color:var(--acc)}
+.chip.net{background:#19331f;color:#9be29b;font-size:14px}
+.chip.net.bad{background:#4a1010;color:#ffb0b0}
 main{padding:14px 20px 40px}
 button{font-family:inherit;cursor:pointer;border:none;border-radius:10px;font-size:16px;padding:10px 18px;background:#2a2f5e;color:#fff;transition:.15s}
 button:hover{background:#3a3f7e}
@@ -48,7 +48,6 @@ label{display:block;margin:12px 0 4px;color:var(--acc2);font-size:15px}
 .rules b{color:var(--acc)}
 .bigcode{font-size:64px;font-weight:bold;text-align:center;color:var(--acc2);letter-spacing:6px;margin:10px 0}
 .center{text-align:center}
-.qr{background:#fff;display:inline-block;padding:10px;border-radius:8px;margin:8px auto}
 .winner{font-size:44px;text-align:center;color:var(--acc);margin:30px 0}
 .standing{font-size:24px;text-align:center;line-height:2}
 .standing .top{color:var(--acc);font-weight:bold}
@@ -66,21 +65,28 @@ label{display:block;margin:12px 0 4px;color:var(--acc2);font-size:15px}
 #pauseoverlay{display:none;position:fixed;inset:0;background:rgba(10,11,30,.94);z-index:50;align-items:center;justify-content:center;flex-direction:column;gap:18px}
 #pauseoverlay .bigp{font-size:60px;color:var(--acc);font-weight:bold}
 #pauseoverlay .ptxt{font-size:20px;color:#cfd3ff}
+#netwarn{display:none;position:fixed;left:8px;right:8px;bottom:8px;background:#4a2c00;color:#ffd54a;padding:8px 12px;border-radius:8px;font-size:14px;z-index:99}
+.err{color:var(--bad);font-size:22px;margin:14px 0}
 </style>
 </head><body>
 <header>
-  <h1>🎮 Ихняя игра</h1>
+  <h1>Ихняя игра</h1>
   <div>Код комнаты: <span class="code" id="roomcode">—</span></div>
+  <div class="chip net" id="netchip">связь…</div>
   <div id="scores"></div>
-  <button id="pbtn" style="display:none" onclick="togglePause()">⏸ Пауза</button>
+  <button id="pbtn" style="display:none" onclick="togglePause()">Пауза</button>
 </header>
 <main id="main"></main>
-<div id="pauseoverlay"><div class="bigp">⏸ Пауза</div><div class="ptxt">Игра приостановлена. Игроки ничего не видят и не могут нажимать кнопки.</div><button class="primary" onclick="resumeGame()">▶ Продолжить</button></div>
+<div id="pauseoverlay"><div class="bigp">Пауза</div><div class="ptxt">Игра приостановлена. Игроки ничего не видят и не могут нажимать кнопки.</div><button class="primary" onclick="resumeGame()">Продолжить</button></div>
+<div id="netwarn"></div>
 <script>
 const VALS=[100,200,300,400,500,600];
 const CAT_CHANCE=0.12, AUC_CHANCE=0.12;
-let peer=null, conns=new Map(), players=new Map(), order=[];
-let hadPeer=false;let netMode='',tryRoom=null,trySend=null;
+if(typeof THEMES==='undefined'){var THEMES=[],SPEED=[],FINALS=[];}
+function questionsOk(){return THEMES.length>0}
+
+let conns=new Map(), players=new Map(), order=[];
+let hadPeer=false;
 let phase='lobby', chooser=null, q=null, tried=new Set(), buzzes=[], answering=null;
 let bids=new Map(), bidOrder=[], used=new Map(), speedDone=false, speedQ=null;
 let timeLeft=0, timeMax=20, tick=null, needAllBid=true, chosenCell=null;
@@ -95,7 +101,6 @@ function check(input,ans){
 }
 function say(t){try{if(window.speechSynthesis){const u=new SpeechSynthesisUtterance(t);u.lang='ru-RU';u.rate=0.95;speechSynthesis.cancel();speechSynthesis.speak(u)}}catch(e){}}
 function beep(n,f){n=n||1;f=f||880;try{const ctx=beep.ctx||(beep.ctx=new (window.AudioContext||window.webkitAudioContext)());let t=ctx.currentTime;for(let i=0;i<n;i++){const o=ctx.createOscillator(),g=ctx.createGain();o.frequency.value=f;o.connect(g);g.connect(ctx.destination);g.gain.setValueAtTime(0.25,t);g.gain.exponentialRampToValueAtTime(0.001,t+0.25);o.start(t);o.stop(t+0.25);t+=0.35}}catch(e){}}
-
 function fanfare(){
   try{
     const ctx=beep.ctx||(beep.ctx=new (window.AudioContext||window.webkitAudioContext)());
@@ -162,53 +167,78 @@ function resumeGame(){
   broadcast();
 }
 
-/* ---------- сеть: Trystero (брокеры MQTT, запас — Nostr) + резерв PeerJS ---------- */
-const NET_APP='ihnyaya-igra-v2';
-const RTC_CFG={iceServers:[
- {urls:'stun:stun.l.google.com:19302'},
- {urls:'stun:stun1.l.google.com:19302'},
- {urls:'stun:stun.cloudflare.com:3478'},
- {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
-]};
-const TRY_V='0.21.3';
-const CDNS={
- mqtt:[
-  'https://cdn.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
-  'https://fastly.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
-  'https://gcore.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
-  'https://testingcf.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
-  'https://unpkg.com/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js'],
- nostr:[
-  'https://cdn.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-nostr.min.js',
-  'https://fastly.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-nostr.min.js',
-  'https://unpkg.com/trystero@'+TRY_V+'/dist/trystero-nostr.min.js']
-};
-let tryKind='',tryLoadPromise=null;
-function tryLoadList(list){
-  return new Promise(res=>{
-    (function next(i){
-      if(i>=list.length)return res(false);
-      const s=document.createElement('script');
-      s.src=list[i];
-      s.onload=()=>{if(window.trystero&&window.trystero.joinRoom)res(true);else{s.remove();next(i+1)}};
-      s.onerror=()=>{s.remove();next(i+1)};
-      document.head.appendChild(s);
-    })(0);
-  });
-}
-function loadTrystero(){
-  if(window.trystero&&window.trystero.joinRoom)return Promise.resolve(true);
-  if(tryLoadPromise)return tryLoadPromise;
-  tryLoadPromise=(async()=>{
-    const pref=(typeof sessionStorage!=='undefined')?sessionStorage.getItem('ig_trykind'):null;
-    const order=pref==='nostr'?['nostr','mqtt']:['mqtt','nostr'];
-    for(const k of order){
-      if(await tryLoadList(CDNS[k])){tryKind=k;return true}
+/* ---------- сеть: встроенный MQTT-клиент (без внешних библиотек), резерв PeerJS ---------- */
+const MQ_BROKERS=[
+  {u:'wss://broker.emqx.io:8084/mqtt',n:'EMQX'},
+  {u:'wss://broker.hivemq.com:8884/mqtt',n:'HiveMQ'},
+  {u:'wss://mqtt.eclipseprojects.io:443/mqtt',n:'Mosquitto'},
+  {u:'wss://broker-cn.emqx.io:8084/mqtt',n:'EMQX-Asia'}
+];
+function mqLen(n){const o=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d|=128;o.push(d)}while(n>0);return o}
+function mqStr(s){const b=Array.from(new TextEncoder().encode(s));return[b.length>>8&255,b.length&255].concat(b)}
+function mqConnect(o){
+  const ws=new WebSocket(o.url,'mqtt');
+  ws.binaryType='arraybuffer';
+  let buf=new Uint8Array(0),opened=false,closedByUs=false;
+  const enc=new TextEncoder(),dec=new TextDecoder();
+  function send(b){try{ws.send(new Uint8Array(b))}catch(e){}}
+  ws.onopen=()=>{
+    const body=[0,4,77,81,84,84,4,2,0,60].concat(mqStr(o.clientId));
+    send([16].concat(mqLen(body.length)).concat(body));
+  };
+  ws.onmessage=ev=>{
+    const d=new Uint8Array(ev.data);
+    const nb=new Uint8Array(buf.length+d.length);nb.set(buf);nb.set(d,buf.length);buf=nb;parse();
+  };
+  ws.onclose=()=>{if(!closedByUs&&o.onClose)o.onClose()};
+  ws.onerror=()=>{};
+  const t=setTimeout(()=>{if(!opened){try{ws.close()}catch(e){}}},9000);
+  function parse(){
+    while(buf.length>=2){
+      let rl=0,mul=1,i=1,done=false;
+      for(;i<buf.length;i++){const b=buf[i];rl+=(b&127)*mul;mul*=128;if(!(b&128)){i++;done=true;break}}
+      if(!done)return;
+      if(buf.length<i+rl)return;
+      const pkt=buf.slice(0,i+rl);buf=buf.slice(i+rl);
+      const tp=pkt[0]>>4;
+      if(tp===2){
+        clearTimeout(t);
+        if(pkt[3]===0){opened=true;subscribe();if(o.onOpen)o.onOpen()}
+        else{closedByUs=true;try{ws.close()}catch(e){}}
+      } else if(tp===3){
+        const tl=(pkt[1]<<8)|pkt[2];
+        const topic=dec.decode(pkt.slice(3,3+tl));
+        let p=3+tl;
+        const qos=(pkt[0]>>1)&3;
+        if(qos>0)p+=2;
+        const payload=dec.decode(pkt.slice(p));
+        let m=null;try{m=JSON.parse(payload)}catch(e){}
+        if(m&&o.onMsg)o.onMsg(topic,m);
+      }
     }
-    return false;
-  })();
-  return tryLoadPromise;
+  }
+  function subscribe(){
+    o.topics.forEach((tp,idx)=>{
+      const body=[(idx+1)>>8&255,(idx+1)&255].concat(mqStr(tp)).concat([0]);
+      send([130].concat(mqLen(body.length)).concat(body));
+    });
+  }
+  setInterval(()=>{if(opened&&!closedByUs)send([192,0])},25000);
+  return{
+    pub(topic,obj,retain){if(!opened||closedByUs)return;const payload=enc.encode(JSON.stringify(obj));const body=mqStr(topic).concat(Array.from(payload));send([(retain?49:48)].concat(mqLen(body.length)).concat(body))},
+    close(){closedByUs=true;clearTimeout(t);try{ws.close()}catch(e){}},
+    isOpen(){return opened&&!closedByUs}
+  };
 }
+let netMode='',mq=null,roomCode='',peer=null;
+function upTopic(){return 'ihnyaya-igra-v3/'+roomCode+'/u'}
+function downTopic(){return 'ihnyaya-igra-v3/'+roomCode+'/d'}
+function netChip(txt,bad){
+  const el=$('#netchip');if(!el)return;
+  el.textContent=txt;
+  el.className='chip net'+(bad?' bad':'');
+}
+function online(id){const p=players.get(id);return !!p&&(Date.now()-(p.last||0)<30000)}
 function loadPeerJS(){
   if(window.Peer)return Promise.resolve(true);
   return new Promise(res=>{
@@ -224,96 +254,85 @@ function loadPeerJS(){
   });
 }
 function showNetWarn(){
-  if(document.getElementById('netwarn'))return;
-  const d=document.createElement('div');d.id='netwarn';
-  d.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;background:#4a2c00;color:#ffd54a;padding:8px 12px;border-radius:8px;font-size:14px;z-index:99';
+  const d=$('#netwarn');
+  d.style.display='block';
   d.textContent='Каналы связи не отвечают. Обновите страницу (Ctrl+F5), отключите блокировщик рекламы или попробуйте мобильный интернет.';
-  document.body.appendChild(d);
+  netChip('нет связи',true);
 }
-function mkAction(room,ns){
-  const a=room.makeAction(ns);
-  if(Array.isArray(a))return{send:(d,t)=>a[0](d,t||null),onMsg:f=>a[1]((d,from)=>f(d,from))};
-  return{send:(d,t)=>{t?a.send(d,{target:t}):a.send(d)},onMsg:f=>{a.onMessage=(d,info)=>{let p=null;if(info&&(typeof info==='object')&&info.peerId)p=info.peerId;else if(typeof info==='string')p=info;f(d,p)}}};
-}
-function roomEvents(room,onJoin,onLeave){
-  if(typeof room.onPeerJoin==='function')room.onPeerJoin(onJoin);else room.onPeerJoin=onJoin;
-  if(typeof room.onPeerLeave==='function')room.onPeerLeave(onLeave);else room.onPeerLeave=onLeave;
-}
-function startTryHost(){
-  const code=Math.random().toString(36).slice(2,6).toUpperCase();
+function startHost(){
+  roomCode=Math.random().toString(36).slice(2,6).toUpperCase();
   hadPeer=false;
-  const {joinRoom}=window.trystero;
-  netMode='try';
-  tryRoom=joinRoom({appId:NET_APP,password:'ihnyaya',rtcConfig:RTC_CFG},'room-'+code);
-  const a=mkAction(tryRoom,'m');
-  trySend=a.send;
-  a.onMsg((m,from)=>onMsg({peer:from},m));
-  roomEvents(tryRoom,
-    id=>{hadPeer=true;if(typeof sessionStorage!=='undefined')sessionStorage.removeItem('ig_trykind');if(!conns.has(id))broadcast()},
-    id=>{conns.delete(id);broadcast()});
-  setTimeout(()=>{
-    if(hadPeer)return;
-    if(tryKind==='mqtt'&&typeof sessionStorage!=='undefined'&&sessionStorage.getItem('ig_trykind')!=='nostr'){
-      sessionStorage.setItem('ig_trykind','nostr');location.reload();return;
+  $('#roomcode').textContent=roomCode;
+  renderLobby(roomCode);
+  netChip('подключаемся…');
+  tryBroker(0);
+  setInterval(()=>{if(phase==='lobby'||pausedFrom)broadcast()},4000);
+  setInterval(()=>{
+    let ch=false;
+    for(const id of [...players.keys()]){
+      if(!online(id)){ch=true}
     }
-    showNetWarn();
-  },18000);
-  $('#roomcode').textContent=code;
-  renderLobby(code);
-  setInterval(()=>{if(phase==='lobby')broadcast()},3000);
+    if(ch&&phase==='lobby')broadcast();
+  },10000);
 }
-function startHost(attempt){
-  attempt=attempt||1;
-  loadTrystero().then(ok=>{
-    if(ok){
-      try{startTryHost()}catch(e){console.error(e);startPeerHost(attempt)}
-      return;
+function tryBroker(i){
+  if(i>=MQ_BROKERS.length){peerFallbackHost();return}
+  const b=MQ_BROKERS[i];
+  netChip('подключаемся… ('+b.n+')');
+  mq=mqConnect({url:b.u,clientId:'igh-'+Math.random().toString(36).slice(2,10),
+    topics:[upTopic(),downTopic()],
+    onMsg:(t,m)=>{if(m&&m.from)onMsg({peer:m.from},m)},
+    onOpen:()=>{netMode='mqtt';netChip('связь: MQTT ('+b.n+')',false);broadcast()},
+    onClose:()=>{
+      if(netMode!=='mqtt')return;
+      netMode='';mq=null;netChip('переподключаемся…',true);
+      setTimeout(()=>tryBroker(0),1500);
     }
-    startPeerHost(attempt);
   });
 }
-function startPeerHost(attempt){
-  attempt=attempt||1;
-  if(!window.Peer){loadPeerJS().then(ok=>{if(!ok){alert('Не удалось загрузить библиотеку связи. Отключите блокировщик рекламы или проверьте интернет.');return}startPeerHost(attempt)});return}
-  const code=Math.random().toString(36).slice(2,6).toUpperCase();
-  try{peer=new Peer('svyaz-quiz-'+code,{debug:0})}catch(e){alert('Не удалось загрузить библиотеку PeerJS. Проверьте интернет.');return}
-  peer.on('open',()=>{ $('#roomcode').textContent=code; renderLobby(code); });
-  peer.on('error',e=>{
-    const t=(e&&e.type)?(''+e.type):(''+e);
-    if(t.indexOf('taken')>-1){peer.destroy();startPeerHost();return}
-    if(t==='network'||t==='server-error'){
-      if(attempt>=5){
+function peerFallbackHost(){
+  netMode='peer';
+  loadPeerJS().then(ok=>{
+    if(!ok){showNetWarn();return}
+    try{peer=new Peer('svyaz-quiz-'+roomCode,{debug:0})}catch(e){showNetWarn();return}
+    netChip('связь: PeerJS (резерв)',false);
+    peer.on('open',()=>{ broadcast() });
+    peer.on('error',e=>{
+      const t=(e&&e.type)?(''+e.type):(''+e);
+      if(t.indexOf('taken')>-1){try{peer.destroy()}catch(x){}setTimeout(()=>peerFallbackHost(),2000);return}
+      if(t==='network'||t==='server-error'){
         $('#roomcode').textContent='—';
-        $('#main').innerHTML='<div class="card"><div class="big">⛔ Нет связи с сетью игр</div>'+
-          '<div class="st">Не удалось подключиться к серверу PeerJS за 5 попыток. Проверьте:<br>'+
-          '1) не блокирует ли антивирус или блокировщик рекламы сайт 0.peerjs.com — откройте <a href="https://0.peerjs.com" target="_blank">0.peerjs.com</a> в новой вкладке (должно ответить что-то вроде "PeerJS: OK");<br>'+
-          '2) попробуйте раздать мобильный интернет и открыть игру через него — так поймём, дело в провайдере или нет;<br>'+
-          '3) обновите страницу (Ctrl+F5) и попробуйте ещё раз.</div>'+
-          '<button onclick="startHost()">Повторить</button></div>';
-      }else{
-        $('#roomcode').textContent='…';
-        $('#main').innerHTML='<div class="card"><div class="big">📡 Связь с сетью игр нестабильна</div>'+
-          '<div class="st">Попытка '+attempt+' из 5 — переподключаемся через 4 секунды…</div></div>';
-        setTimeout(()=>{try{peer.destroy()}catch(x){} startPeerHost(attempt+1)},4000);
+        $('#main').innerHTML='<div class="card"><div class="err">Нет связи с сетью игр</div>'+
+          '<div class="rules">Не удалось подключиться к резервному серверу PeerJS за 5 попыток. Основные каналы (MQTT-брокеры) тоже не ответили.<br>'+
+          '1) обновите страницу (Ctrl+F5) и попробуйте ещё раз;<br>'+
+          '2) попробуйте раздать мобильный интернет и открыть игру через него — так поймём, дело в провайдере или нет.</div>'+
+          '<button onclick="location.reload()">Повторить</button></div>';
       }
-      return;
-    }
-    console.error('Peer error:',e);
-  });
-  peer.on('disconnected',()=>{ try{peer.reconnect()}catch(x){} });
-  peer.on('connection',c=>{
-    c.on('data',m=>onMsg(c,m));
-    c.on('close',()=>{conns.delete(c.peer);broadcast()});
+      console.error('Peer error:',e);
+    });
+    peer.on('disconnected',()=>{ try{peer.reconnect()}catch(x){} });
+    peer.on('connection',c=>{
+      c.on('data',m=>{const p=players.get(c.peer);if(p)p.last=Date.now();onMsg(c,m)});
+      c.on('open',()=>{conns.set(c.peer,c)});
+      c.on('close',()=>{conns.delete(c.peer);broadcast()});
+    });
   });
 }
-function sendTo(id,m){if(netMode==='try'){if(trySend)trySend(m,id);return}const c=conns.get(id);if(c&&c.open)c.send(m)}
-function broadcast(){const s=snapshot();if(netMode==='try'){if(trySend)trySend({type:'state',s:s});render();return}conns.forEach(c=>{if(c.open)c.send({type:'state',s:s})});render()}
+function sendTo(id,m){if(netMode==='mqtt'){if(mq)mq.pub(downTopic(),{to:id,msg:m});return}const c=conns.get(id);if(c&&c.open)c.send(m)}
+function broadcast(){
+  const st={type:'state',s:snapshot()};
+  if(netMode==='mqtt'){if(mq)mq.pub(downTopic(),st,true)}
+  else{conns.forEach(c=>{if(c.open)c.send(st)})}
+  render();
+}
 
 function snapshot(){
-  const ps=[...players.entries()].map(([id,p])=>({id:id,name:p.name,score:p.score,online:conns.has(id)}));
+  const ps=[...players.entries()].map(([id,p])=>({id:id,name:p.name,score:p.score,online:online(id)}));
   return {
+    ts:Date.now(),
     phase:phase, chooser:chooser,
     players:ps, order:order.slice(),
+    themes:THEMES.map(t=>t.name), vals:VALS,
     q:q?{theme:q.theme,value:q.value,cat:!!q.cat,auction:!!q.auction,speed:!!q.speed,
         text:q.text,showAns:(phase==='reveal'||phase==='final_judge'),ans:(phase==='reveal'||phase==='final_judge')?q.ans:null}:null,
     open:phase==='buzz', tried:[...tried], answering:answering,
@@ -327,19 +346,21 @@ function snapshot(){
       answered:[...finalAnswers.keys()],
       judged:[...judged.entries()]
     }:null,
-    bidsInfo:phase==='auction'?{count:bids.size,meDone:null,needed:players.size}:{}
+    bidsInfo:phase==='auction'?{count:bids.size}:null
   };
 }
 function onMsg(c,m){
   if(!m)return;
   if(pausedFrom)return;
-  if(m.type==='join'){
+  if(!c.peer)return;
+  if(players.has(c.peer))players.get(c.peer).last=Date.now();
+  if(m.type==='ping')return;
+  if(m.type==='hello'||m.type==='join'){
     if(players.size>=15){sendTo(c.peer,{type:'full'});return}
     if(!players.has(c.peer)){
-      players.set(c.peer,{name:(m.name||'Игрок').slice(0,15),score:0});
+      players.set(c.peer,{name:(m.name||'Игрок').slice(0,15),score:0,last:Date.now()});
       order.push(c.peer);
     }
-    conns.set(c.peer,c);
     sendTo(c.peer,{type:'you',id:c.peer});
     beep(1,660);
     broadcast();
@@ -363,7 +384,7 @@ function onMsg(c,m){
     if(phase==='auction'&&!bids.has(c.peer)&&players.has(c.peer)){
       let v=Math.max(0,Math.min(Math.floor(+m.amount||0),players.get(c.peer).score));
       bids.set(c.peer,v); bidOrder.push(c.peer); beep(1,700);
-      const active=[...players.keys()].filter(id=>conns.has(id));
+      const active=[...players.keys()].filter(id=>online(id));
       if(active.every(id=>bids.has(id))) resolveAuction();
       else broadcast();
     }
@@ -377,7 +398,7 @@ function onMsg(c,m){
   }
   else if(m.type==='pick'){
     const key=m.theme+'_'+m.value;
-    if(phase==='select'&&!used.has(key)&&(c.peer===chooser||chooser===null||!conns.has(chooser))){
+    if(phase==='select'&&!used.has(key)&&(c.peer===chooser||chooser===null||!online(chooser))){
       startQuestion(m.theme,m.value);
     }
   }
@@ -385,6 +406,7 @@ function onMsg(c,m){
 
 /* ---------- логика игры ---------- */
 function startGame(){
+  if(!questionsOk()){alert('Не загрузился файл вопросов questions.js. Он должен лежать рядом с этой страницей. Обновите страницу (Ctrl+F5).');return}
   if(players.size<1){alert('Нужен хотя бы один игрок');return}
   speedQ=SPEED[Math.floor(Math.random()*SPEED.length)];
   q={theme:'Разминка',value:100,text:speedQ.q,ans:speedQ.a,speed:true,cat:false,auction:false};
@@ -472,8 +494,8 @@ function hofHtml(){
   all.sort((a,b)=>b.score-a.score);
   const top=all.slice(0,10), worst=all.slice(-5);
   let h='<div class="hofwrap">';
-  h+='<div class="hof"><h3>🏅 Доска почёта</h3>'+(top.length?top.map((r,i)=>'<div class="hrow"><span>'+(i+1)+'. '+esc(r.name)+'</span><b>'+r.score+'</b></div>').join(''):'<div class="hrow">Пока пусто</div>')+'</div>';
-  h+='<div class="hof shame"><h3>💩 Доска позора</h3>'+(worst.length?worst.map(r=>'<div class="hrow"><span>'+esc(r.name)+'</span><b>'+r.score+'</b></div>').join(''):'<div class="hrow">Пока пусто</div>')+'</div>';
+  h+='<div class="hof"><h3>Доска почёта</h3>'+(top.length?top.map((r,i)=>'<div class="hrow"><span>'+(i+1)+'. '+esc(r.name)+'</span><b>'+r.score+'</b></div>').join(''):'<div class="hrow">Пока пусто</div>')+'</div>';
+  h+='<div class="hof shame"><h3>Доска позора</h3>'+(worst.length?worst.map(r=>'<div class="hrow"><span>'+esc(r.name)+'</span><b>'+r.score+'</b></div>').join(''):'<div class="hrow">Пока пусто</div>')+'</div>';
   return h+'</div>';
 }
 function startFinalBid(){
@@ -570,41 +592,32 @@ function renderScores(){
 }
 function renderLobby(code){
   renderScores();
-  const isHttp=location.protocol.startsWith('http');
-  let qr='';
-  if(isHttp&&window.QRCode){
-    const url=location.href.split('#')[0].replace(/(?:host|index)\.html.*$/,'')+'player.html#'+code;
-    qr='<div class="qr" id="qrbox"></div>';
-  }
+  const base=location.origin+location.pathname.replace(/[^/]*$/,'');
   $('#main').innerHTML='<div class="card center">'+
-    '<div class="rules">Игроки подключаются со своих телефонов: откройте <b>player.html</b> (можно отправить файл в мессенджере) и введите код комнаты, либо отсканируйте QR-код.</div>'+
-    '<div class="bigcode">'+code+'</div>'+qr+
+    '<div class="rules">Игроки заходят с телефонов: откройте <b>'+esc(base+'player.html')+'</b> и введите код комнаты. Ссылку можно отправить в мессенджере.</div>'+
+    '<div class="bigcode">'+esc(code)+'</div>'+
     '<div id="plist" class="tagline"></div>'+
     '<p><button class="primary" onclick="startGame()">Начать игру</button></p>'+
     '<div class="rules center"><b>Правила:</b> первый вопрос — на скорость, победитель выбирает тему.<br>'+
     'Дальше темой всегда выбирает тот, кто верно ответил на предыдущий.<br>'+
-    'Неверный ответ: −стоимость вопроса, вопрос уходит остальным.<br>'+
-    'Иногда попадаются <span class="cat">Кот в мешке (×2, угадавший выбирает тему)</span> и <span class="auc">Аукцион (ставки до своего счёта)</span>.</div></div>';
-  if(isHttp&&window.QRCode){
-    const url=location.href.split('#')[0].replace(/(?:host|index)\.html.*$/,'')+'player.html#'+code;
-    try{new QRCode($('#qrbox'),{text:url,width:180,height:180})}catch(e){}
-  }
+    'Неверный ответ: минус стоимость вопроса, вопрос уходит остальным.<br>'+
+    'Иногда попадаются <span class="cat">Кот в мешке (x2, угадавший выбирает тему)</span> и <span class="auc">Аукцион (ставки до своего счёта)</span>.</div></div>';
   updatePlist();
-  if(q)setInterval(()=>updatePlist(),2000);
 }
 function updatePlist(){
   const el=$('#plist');if(!el)return;
-  el.textContent=players.size?('Игроки ('+players.size+'/15): '+[...players.values()].map(p=>p.name).join(', ')):'Пока никого — ждём игроков…';
+  const on=[...players.entries()].filter(([id,p])=>online(id));
+  el.textContent=on.length?('Игроки ('+on.length+'/15): '+on.map(([,p])=>p.name).join(', ')):'Пока никого — ждём игроков…';
 }
 function render(){
   renderScores();
   const m=$('#main'); if(!m)return;
   const ov=$('#pauseoverlay'); if(ov)ov.style.display=pausedFrom?'flex':'none';
   const pb=$('#pbtn'); if(pb)pb.style.display=(phase==='lobby'||phase==='over')?'none':'block';
-  if(phase==='lobby'){if($('#roomcode').textContent!=='—')updatePlist();return}
+  if(phase==='lobby'){updatePlist();return}
   if(phase==='over'){
     const st=[...players.values()].sort((a,b)=>b.score-a.score);
-    m.innerHTML='<div class="winner">🏆 Победитель: '+esc(st[0]?st[0].name:'—')+'</div>'+
+    m.innerHTML='<div class="winner">Победитель: '+esc(st[0]?st[0].name:'—')+'</div>'+
       '<div class="standing">'+st.map((p,i)=>(i+1)+'. '+esc(p.name)+' — '+p.score).join('<br>')+'</div>'+
       hofHtml()+
       '<p class="center"><button class="primary" onclick="location.reload()">Новая игра</button></p>';
@@ -618,7 +631,7 @@ function render(){
   }
   if(phase==='final_intro'){
     const names=leadIds.map(id=>players.get(id)?players.get(id).name:'—');
-    m.innerHTML='<div class="card center"><div class="winner">🏁 Финал!</div>'+
+    m.innerHTML='<div class="card center"><div class="winner">Финал!</div>'+
       '<div class="finlist">Участники финала:<br>'+names.map(esc).join('<br>')+'</div>'+
       '<div class="rules">Каждый участник делает ставку в пределах своего счёта. Затем все отвечают на один финальный вопрос одновременно: верно — ставка прибавляется, неверно — отнимается.</div>'+
       '<p><button class="primary" onclick="startFinalBid()">Начать финал</button> '+
@@ -626,39 +639,39 @@ function render(){
     return;
   }
   if(phase==='final_bid'){
-    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:26px">🔨 Ставки в финале</div>'+
+    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:26px">Ставки в финале</div>'+
       '<div class="finlist">'+finals.map(id=>{const p=players.get(id);const b=finalBids.get(id);
         return '<div class="finrow"><span>'+esc(p?p.name:'—')+'</span><b>'+(b===undefined?'…':b)+'</b></div>'}).join('')+'</div>'+
       timerHtml()+'</div>';
     return;
   }
   if(phase==='final_read'){
-    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">🏁 Финальный вопрос</div>'+
+    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">Финальный вопрос</div>'+
       '<div class="qtext">'+esc(finalQ.q)+'</div><div class="tagline">Думаем… скоро откроются поля для ответов</div>'+timerHtml()+'</div>';
     return;
   }
   if(phase==='final_answer'){
-    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">🏁 Финальный вопрос</div>'+
+    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">Финальный вопрос</div>'+
       '<div class="qtext">'+esc(finalQ.q)+'</div>'+
       '<div class="tagline">Ответили: '+finalAnswers.size+' из '+finals.length+'</div>'+timerHtml()+'</div>';
     return;
   }
   if(phase==='final_judge'){
-    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">🏁 Финал — вердикт ведущего</div>'+
+    m.innerHTML='<div class="card center"><div class="tagline" style="color:var(--acc);font-size:24px">Финал — вердикт ведущего</div>'+
       '<div class="qtext">'+esc(finalQ.q)+'</div><div class="ans">Ответ: <b>'+esc(finalQ.a)+'</b></div>'+
       finals.map(id=>{const p=players.get(id);const ok=judged.get(id);
         return '<div class="finrow"><span><b>'+esc(p?p.name:'—')+'</b> (ставка '+(finalBids.get(id)||0)+')</span>'+
           '<span class="fans">'+esc(finalAnswers.get(id)||'—')+'</span>'+
-          '<span><button class="ok" onclick="judgePick(\''+id+'\',true)" '+(ok===undefined?'':'disabled')+'>✓ Верно</button> '+
-          '<button class="danger" onclick="judgePick(\''+id+'\',false)" '+(ok===undefined?'':'disabled')+'>✗ Неверно</button></span></div>'}).join('')+
+          '<span><button class="ok" onclick="judgePick(\''+id+'\',true)" '+(ok===undefined?'':'disabled')+'>Верно</button> '+
+          '<button class="danger" onclick="judgePick(\''+id+'\',false)" '+(ok===undefined?'':'disabled')+'>Неверно</button></span></div>'}).join('')+
       '<div class="tagline">После всех вердиктов игра завершится автоматически</div></div>';
     return;
   }
   if(phase==='read'||phase==='buzz'||phase==='answer'||phase==='auction'){
     const tags=[];
-    if(q.cat)tags.push('<span class="cat">🐈 Кот в мешке — стоит '+q.value*2+'</span>');
-    if(q.auction)tags.push('<span class="auc">🔨 Аукцион</span>');
-    if(q.speed)tags.push('<span class="sp">⚡ Разминка</span>');
+    if(q.cat)tags.push('<span class="cat">Кот в мешке — стоит '+q.value*2+'</span>');
+    if(q.auction)tags.push('<span class="auc">Аукцион</span>');
+    if(q.speed)tags.push('<span class="sp">Разминка</span>');
     let mid='';
     if(phase==='read')mid='<div class="tagline">Читаем вопрос… кнопки откроются автоматически</div>';
     if(phase==='buzz')mid='<div class="buzzline" id="buzzline"></div><div class="tagline">Ждём, кто нажмёт первым…</div>';
@@ -671,10 +684,10 @@ function render(){
       (phase==='reveal'?'':timerHtml())+
       '<div class="tools">'+
         (phase==='read'?'<button class="primary" onclick="openBuzz()">Открыть кнопки</button>':'')+
-        (phase==='buzz'||phase==='answer'?'<button class="ok" onclick="if(phase===\'answer\')applyCorrect()">✓ Верно</button>':'')+
-        (phase==='answer'?'<button class="danger" onclick="applyWrong(answering)">✗ Неверно</button>':'')+
+        (phase==='buzz'||phase==='answer'?'<button class="ok" onclick="if(phase===\'answer\')applyCorrect()">Верно</button>':'')+
+        (phase==='answer'?'<button class="danger" onclick="applyWrong(answering)">Неверно</button>':'')+
         (phase!=='reveal'?'<button onclick="reveal(false)">Показать ответ</button>':'')+
-        (phase==='reveal'?'<button class="primary" onclick="nextQuestion()">Следующий вопрос →</button>':'')+
+        (phase==='reveal'?'<button class="primary" onclick="nextQuestion()">Следующий вопрос</button>':'')+
       '</div></div>';
     if(phase==='buzz'||phase==='answer'||phase==='auction')startTimer();
     renderBuzzline();
@@ -685,8 +698,8 @@ function renderBuzzline(){
   el.innerHTML=order.map(id=>{
     const p=players.get(id); if(!p)return '';
     let cls='buzz',t=esc(p.name);
-    if(tried.has(id)){cls+=' tried';t='✗ '+t}
-    if(id===answering){cls+=' hit';t='🎤 '+t}
+    if(tried.has(id)){cls+=' tried';t='x '+t}
+    if(id===answering){cls+=' hit';t='> '+t}
     return '<span class="'+cls+'">'+t+'</span>';
   }).join('');
 }
@@ -698,10 +711,9 @@ function boardHtml(){
       const key=i+'_'+j;
       if(used.has(key)){
         const info=used.get(key);
-        const mark=info==='cat'?'🐈':(info==='auc'?'🔨':'·');
+        const mark=info==='cat'?'K':(info==='auc'?'A':'·');
         h+='<div class="cell used">'+mark+' '+(info==='cat'?(v*2):v)+(info==='auc'?' аукц.':'')+'</div>';
       } else {
-        const mine=chooser&&players.get(chooser);
         h+='<div class="cell" onclick="pickCell('+i+','+j+')">'+v+'</div>';
       }
     });
