@@ -3,8 +3,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>Ихняя игра — игрок</title>
-<script src="peerjs.min.js"></script>
-<script>window.Peer||document.write('<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"><\/script>')</script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:#12142a;color:#fff;font-family:'Segoe UI',Arial,sans-serif;min-height:100vh;padding:14px;font-size:18px}
@@ -27,47 +25,233 @@ button.primary{background:#ffd54a;color:#222;font-weight:bold}
 .scores b{color:#ffd54a}
 .chip{background:#2a2f5e;border-radius:16px;padding:3px 12px;display:inline-block;margin:2px}
 .big{font-size:26px;text-align:center;color:#ffd54a;font-weight:bold}
+.tbar{max-width:400px;margin:8px auto;height:14px;background:#191b33;border-radius:7px;overflow:hidden}
+.tfill{height:100%;width:100%;background:#ffd54a;border-radius:7px;transition:width 1s linear}
+.tfill.low{background:#ff5252}
+.finlist{line-height:2}
 </style></head><body>
 <h2 id="ttl">🎮 Ихняя игра</h2>
 <div id="main"></div>
 <script>
-let peer=null,conn=null,myId=null,lastState=null;
+let myId='P'+Math.random().toString(36).slice(2,9),lastState=null,hostId=null,tryGotState=false,lastStateTime=0;
+let mqtt=null,topics=null,jT=null,pT=null,wT=null;
+let hash=location.hash.replace('#','').trim();
 const $=s=>document.querySelector(s);
 function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
 
 function renderJoin(err){
-  const hash=location.hash.replace('#','');
   $('#main').innerHTML='<div class="card">'+
     (err?'<div class="st" style="color:#ff5252">'+esc(err)+'</div>':'')+
     '<label>Ваше имя</label><input id="nm" maxlength="15" placeholder="Имя">'+
-    '<label>Код комнаты</label><input id="cd" maxlength="4" value="'+esc(hash)+'" placeholder="Например, A7K2">'+
+    '<label>Код комнаты</label><input id="cd" maxlength="5" value="'+esc(hash)+'" placeholder="Например, А7К2">'+
     '<button class="primary" onclick="join()">Подключиться</button>'+
     '<div class="st">Имя и код вам скажет ведущий (или отсканируйте QR-код с экрана игры).</div></div>';
 }
-function join(){
-  const nm=($('#nm').value||'Игрок').trim().slice(0,15);
-  const cd=($('#cd').value||'').trim().toUpperCase().replace(/[АВЕКМНОРСТУХ]/g,c=>'ABEKMHOPCTYX'['АВЕКМНОРСТУХ'.indexOf(c)]);
-  if(!cd){renderJoin('Введите код комнаты');return}
-  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd+'')+'…</div>';
-  try{peer=new Peer({debug:0})}catch(e){renderJoin('Нет библиотеки PeerJS — проверьте интернет');return}
-  peer.on('open',id=>{
-    myId=id;
-    conn=peer.connect('svyaz-quiz-'+cd,{reliable:true});
-    conn.on('open',()=>{conn.send({type:'join',name:nm})});
-    conn.on('data',onData);
-    conn.on('close',()=>{renderJoin('Соединение потеряно. Обновите страницу и введите код ещё раз')});
-    setTimeout(()=>{if(!conn||!conn.open)renderJoin('Не удалось подключиться. Проверьте код комнаты и интернет')},8000);
+
+/* ---------- сеть: встроенный MQTT-клиент (без внешних библиотек).
+   Первый канал — российский бесплатный брокер ClusterFly, дальше публичные запасные ---------- */
+const CF_USER='user_2287e5e3',CF_PASS='P22YyZ80-a9sB';
+const BROKERS=[
+ {name:'ClusterFly',letter:'C',prefix:'user_2287e5e3/ihnyaya/',throttle:1200,
+  urls:['wss://srv2.clusterfly.ru:9994/mqtt','wss://srv2.clusterfly.ru:9994/'],
+  user:CF_USER,pass:CF_PASS},
+ {name:'HiveMQ',letter:'H',prefix:'ihnyaya-igra/',urls:['wss://broker.hivemq.com:8884/mqtt']},
+ {name:'EMQX',letter:'E',prefix:'ihnyaya-igra/',urls:['wss://broker.emqx.io:8084/mqtt']},
+ {name:'Mosquitto',letter:'M',prefix:'ihnyaya-igra/',
+  urls:['wss://test.mosquitto.org:8081/mqtt','wss://test.mosquitto.org:8081/']}
+];
+function mLen(n){const r=[];do{let d=n%128;n=Math.floor(n/128);if(n>0)d+=128;r.push(d)}while(n>0);return r}
+function sBytes(s){const b=new TextEncoder().encode(s);return[b.length>>8&255,b.length&255].concat(Array.from(b))}
+function MiniMQ(o){
+  this.urls=o.urls;this.ui=0;this.user=o.user||null;this.pass=o.pass||null;this.cid=o.cid;
+  this.onMsg=o.onMsg||null;this.onOpen=o.onOpen||null;this.onFail=o.onFail||null;this.onClose=o.onClose||null;
+  this.throttle=o.throttle||0;this.connected=false;this.q=[];this.lastPub=0;this.pid=1;this.buf=[];this._f=false;
+  this._open();
+}
+MiniMQ.prototype._open=function(){
+  const self=this;let ws;
+  try{ws=new WebSocket(this.urls[this.ui],'mqtt')}catch(e){setTimeout(()=>self._fail(),0);return}
+  ws.binaryType='arraybuffer';this.ws=ws;
+  const ft=setTimeout(()=>{if(!self.connected){try{ws.close()}catch(e){}}},9000);
+  ws.onopen=()=>{
+    clearTimeout(ft);
+    const flags=0x02|(self.user?0x80:0)|(self.pass?0x40:0);
+    const vh=[0,4,77,81,84,84,4,flags,1,240];
+    let pl=sBytes(self.cid);
+    if(self.user)pl=pl.concat(sBytes(self.user));
+    if(self.pass)pl=pl.concat(sBytes(self.pass));
+    self.raw(0x10,vh.concat(pl));
+  };
+  ws.onmessage=ev=>{
+    if(!(ev.data instanceof ArrayBuffer))return;
+    const d=new Uint8Array(ev.data);
+    for(let i=0;i<d.length;i++)self.buf.push(d[i]);
+    self.parse();
+  };
+  ws.onclose=()=>{clearTimeout(ft);if(!self.connected)self._fail();else{self.connected=false;clearInterval(self.pingT);if(self.flushT){clearInterval(self.flushT);self.flushT=null}if(self.onClose)self.onClose()}};
+  ws.onerror=()=>{};
+};
+MiniMQ.prototype._fail=function(){
+  if(this._f)return;this._f=true;
+  clearInterval(this.pingT);if(this.flushT){clearInterval(this.flushT);this.flushT=null}
+  if(this.ui<this.urls.length-1){this.ui++;this._f=false;this._open();return}
+  if(this.onFail)this.onFail();
+};
+MiniMQ.prototype.raw=function(h,body){
+  if(!this.ws||this.ws.readyState!==1)return;
+  const pkt=[h].concat(mLen(body.length)).concat(body);
+  try{this.ws.send(new Uint8Array(pkt))}catch(e){}
+};
+MiniMQ.prototype.parse=function(){
+  const dec=new TextDecoder();
+  for(;;){
+    if(this.buf.length<2)break;
+    const t=this.buf[0]>>4;
+    let rl=0,mul=1,i=1,ok=false;
+    while(i<this.buf.length){
+      const b=this.buf[i];rl+=(b&127)*mul;mul*=128;i++;
+      if(!(b&128)){ok=true;break}
+      if(i>5)break;
+    }
+    if(!ok)break;
+    if(this.buf.length<i+rl)break;
+    const body=this.buf.slice(i,i+rl);
+    this.buf=this.buf.slice(i+rl);
+    this.handle(t,body,dec);
+  }
+};
+MiniMQ.prototype.handle=function(t,b,dec){
+  if(t===2){
+    const rc=b[1];
+    if(rc===0){this.connected=true;const self=this;this.pingT=setInterval(()=>self.raw(0xC0,[0]),25000);if(this.onOpen)this.onOpen()}
+    else{try{this.ws.close()}catch(e){}this._fail()}
+    return;
+  }
+  if(t===3){
+    const tl=(b[0]<<8)|b[1];
+    const topic=dec.decode(b.slice(2,2+tl));
+    const payload=dec.decode(b.slice(2+tl));
+    if(this.onMsg)this.onMsg(topic,payload);
+    return;
+  }
+  if(t===9||t===13)return;
+  if(t===14){try{this.ws.close()}catch(e){}}
+};
+MiniMQ.prototype.sub=function(topic){
+  const pid=this.pid++&65535;
+  this.raw(0x82,[pid>>8,pid&255].concat(sBytes(topic)).concat([0]));
+};
+MiniMQ.prototype.pub=function(topic,payload,retain){
+  retain=!!retain;
+  if(retain){for(let k=this.q.length-1;k>=0;k--){if(this.q[k].t===topic&&this.q[k].r){this.q.splice(k,1);break}}}
+  this.q.push({t:topic,p:payload,r:retain});
+  this.flush();
+};
+MiniMQ.prototype.flush=function(){
+  if(!this.connected)return;
+  const now=Date.now();
+  if(now-this.lastPub<this.throttle){
+    if(!this.flushT)this.flushT=setInterval(()=>{if(this.connected&&this.q.length&&Date.now()-this.lastPub>=this.throttle)this.doSend()},150);
+    return;
+  }
+  this.doSend();
+};
+MiniMQ.prototype.doSend=function(){
+  if(!this.connected||!this.q.length)return;
+  const m=this.q.shift();
+  this.lastPub=Date.now();
+  this.raw(0x30|(m.r?1:0),sBytes(m.t).concat(Array.from(new TextEncoder().encode(m.p||''))));
+  if(this.q.length)this.flush();
+};
+function roomTopics(b,key){return{up:b.prefix+'room-'+key+'/up',down:b.prefix+'room-'+key+'/down'}}
+
+let ordCtx=null,ordSi=0,nmCtx='',cdCtx='';
+function stopJoin(){
+  if(jT){clearInterval(jT);jT=null}
+  if(pT){clearInterval(pT);pT=null}
+  if(wT){clearTimeout(wT);wT=null}
+  if(mqtt){mqtt.onFail=null;mqtt.onClose=null;mqtt.onMsg=null;try{mqtt.ws.close()}catch(e){}mqtt=null}
+}
+function brokerOrder(cd){
+  const bi='CHEM'.indexOf(cd[0]);
+  const rest=bi>-1?cd.slice(1):cd;
+  const ord=[];
+  if(bi>-1)ord.push(bi);
+  for(let i=0;i<BROKERS.length;i++)if(i!==bi)ord.push(i);
+  return ord;
+}
+function sendJoin(nm){
+  if(mqtt&&mqtt.connected)mqtt.pub(topics.up,JSON.stringify({from:myId,type:'join',name:nm}),false);
+}
+function joinSeq(ord,si,nm,cd){
+  stopJoin();
+  ordCtx=ord;ordSi=si;nmCtx=nm;cdCtx=cd;
+  if(si>=ord.length){
+    $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Комната '+esc(cd)+' не отвечает ни на одном канале. Проверьте, что ведущий открыл свой экран (там горит код комнаты), и что код введён верно. Затем обновите страницу.</div><button class="primary" onclick="location.reload()">Попробовать ещё раз</button></div>';
+    return;
+  }
+  const bi=ord[si],b=BROKERS[bi];
+  const rest=bi===('CHEM'.indexOf(cd[0]))?cd.slice(1):cd;
+  topics=roomTopics(b,rest);
+  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd)+'…<br>Канал '+(si+1)+' из '+ord.length+': <b>'+esc(b.name)+'</b></div>';
+  mqtt=new MiniMQ({urls:b.urls,user:b.user,pass:b.pass,throttle:b.throttle||0,
+    cid:'igp_'+Math.random().toString(36).slice(2,10),
+    onOpen:()=>{
+      try{mqtt.sub(topics.down)}catch(e){}
+      sendJoin(nm);
+      jT=setInterval(()=>{if(!tryGotState)sendJoin(nm)},2500);
+      pT=setInterval(()=>{if(mqtt&&mqtt.connected&&tryGotState)mqtt.pub(topics.up,JSON.stringify({from:myId,type:'ping'}),false)},5000);
+      wT=setTimeout(()=>{if(!tryGotState)joinSeq(ord,si+1,nm,cd)},15000);
+    },
+    onMsg:(tp,pl)=>{
+      if(!topics||tp!==topics.down)return;
+      let m;try{m=JSON.parse(pl)}catch(e){return}
+      onData(m,m.from);
+    },
+    onFail:()=>{if(!tryGotState)joinSeq(ord,si+1,nm,cd)},
+    onClose:()=>{
+      if(tryGotState){
+        tryGotState=false;
+        $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Связь с ведущим потеряна. Ищем комнату на других каналах…</div></div>';
+        joinSeq(brokerOrder(cd),0,nm,cd);
+      } else joinSeq(ord,si+1,nm,cd);
+    }
   });
-  peer.on('error',e=>{renderJoin('Ошибка соединения: '+e.type)});
 }
-function onData(m){
+function join(){
+  const nm=($('#nm')?$('#nm').value:'').trim().slice(0,15);
+  const cd=($('#cd')?$('#cd').value.trim():(hash||'')).toUpperCase().replace(/[^A-ZА-Я0-9]/g,'');
+  if(!cd){renderJoin('Введите код комнаты');return}
+  joinSeq(brokerOrder(cd),0,nm,cd);
+}
+setInterval(()=>{
+  if(tryGotState&&mqtt&&mqtt.connected&&lastStateTime&&Date.now()-lastStateTime>22000){
+    tryGotState=false;
+    $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Связь с ведущим потеряна. Если игра ещё идёт — обновите страницу и войдите снова (счёт у ведущего сохранится).</div><button class="primary" onclick="location.reload()">Переподключиться</button></div>';
+    stopJoin();
+  }
+},3000);
+
+function onData(m,from){
   if(!m)return;
+  if(m.to&&m.to!==myId)return;
   if(m.type==='full'){renderJoin('В комнате уже 15 игроков — больше нельзя');return}
-  if(m.type==='state'){lastState=m.s;render(m.s)}
+  if(m.type==='you'){if(lastState)render(lastState);return}
+  if(m.type==='state'){lastState=m.s;tryGotState=true;lastStateTime=Date.now();if(!hostId&&from)hostId=from;render(m.s)}
 }
-function send(m){if(conn&&conn.open)conn.send(m)}
+
+function send(m){
+  if(!mqtt||!mqtt.connected)return;
+  const m2=Object.assign({},m);m2.from=myId;
+  mqtt.pub(topics.up,JSON.stringify(m2),false);
+}
 
 function render(s){
+  if(s.paused){
+    $('#main').innerHTML='<div class="card"><div class="big">⏸ Пауза</div><div class="st">Ведущий приостановил игру. Ждите…</div></div>';
+    return;
+  }
+  const saved={};['ans','bid','fans','fbid'].forEach(i=>{const el=document.getElementById(i);if(el)saved[i]=el.value});
   const me=s.players.find(p=>p.id===myId);
   if(!me){$('#main').innerHTML='<div class="card st">Ждём подтверждения…</div>';return}
   let h='<div class="card"><div class="scores">Счёт: <b>'+me.score+'</b> &nbsp; ';
@@ -84,7 +268,7 @@ function render(s){
     const ch=s.players.find(p=>p.id===s.chooser);
     if(s.chooser===myId){
       h+='<div class="card"><div class="big">Ваш ход — выбирайте вопрос!</div>';
-      s.themes.forEach((name,i)=>{h+='<div class="theme"><div class="t">'+esc(name)+'</div><div class="vals">';
+      THEMES.forEach((t,i)=>{h+='<div class="theme"><div class="t">'+esc(t.name)+'</div><div class="vals">';
         [100,200,300,400,500,600].forEach((v,j)=>{
           const usedKey=s.used.find(u=>u[0]===i+'_'+j);
           if(usedKey)h+='<button disabled>'+v+'</button>';
@@ -96,9 +280,42 @@ function render(s){
       h+='<div class="card st">Тему выбирает: <b>'+esc(ch?ch.name:'ведущий')+'</b></div>';
     }
   }
-  if(s.q){
+  if(s.phase==='final_intro'){
+    h+='<div class="card"><div class="big">🏁 Финал!</div><div class="st finlist">Участники: '+(s.finNames||[]).map(esc).join(', ')+'</div>'+
+       '<div class="st">'+(s.finNames&&s.finNames.indexOf(me.name)>-1?'Вы в финале! Готовьтесь делать ставку.':'Болеем за лидеров!')+'</div></div>';
+  }
+  if(s.phase==='final_bid'){
+    const part=s.fin&&s.fin.parts.find(p=>p.id===myId);
+    if(part){
+      const done=s.fin.bids.find(b=>b[0]===myId);
+      if(done)h+='<div class="card"><div class="big">Ставка принята: '+done[1]+'</div><div class="st">Ждём остальных…</div></div>';
+      else h+='<div class="card"><div class="big">Ваша ставка (у вас '+me.score+')</div>'+
+        '<input id="fbid" type="number" inputmode="numeric" min="0" max="'+me.score+'">'+
+        '<button class="primary" onclick="send({type:\'finalbid\',amount:+document.getElementById(\'fbid\').value||0})">Сделать ставку</button></div>';
+    } else h+='<div class="card st">Идёт финал — лидеры делают ставки. Болеем!</div>';
+    if(s.timeLeft>0)h+=timerHtml(s.timeLeft,s.timeMax);
+  }
+  if(s.phase==='final_read'){
+    h+='<div class="card"><div class="big">🏁 Финальный вопрос</div><div class="qtext">'+esc(s.q?s.q.text:'')+'</div><div class="st">Думаем…</div></div>';
+    if(s.timeLeft>0)h+=timerHtml(s.timeLeft,s.timeMax);
+  }
+  if(s.phase==='final_answer'){
+    const part=s.fin&&s.fin.parts.find(p=>p.id===myId);
+    if(part){
+      const done=s.fin.answered.indexOf(myId)>-1;
+      if(done)h+='<div class="card st">Ответ принят! Ждём остальных…</div>';
+      else h+='<div class="card"><div class="big">Ваш ответ</div><input id="fans" autocomplete="off">'+
+        '<button class="primary" onclick="send({type:\'answer\',text:document.getElementById(\'fans\').value.trim()})">Ответить</button></div>';
+    } else h+='<div class="card st">Финальный вопрос отвечают лидеры. Ждём…</div>';
+    h+='<div class="st">Ответили: '+(s.fin?s.fin.answered.length:0)+' из '+(s.fin?s.fin.parts.length:0)+'</div>';
+    if(s.timeLeft>0)h+=timerHtml(s.timeLeft,s.timeMax);
+  }
+  if(s.phase==='final_judge'){
+    h+='<div class="card st">'+(s.fin&&s.fin.answered.indexOf(myId)>-1?'Ответ принят — ведущий выносит вердикт…':'Финал! Ведущий выносит вердикт…')+'</div>';
+  }
+  if(s.q&&!String(s.phase).startsWith('final')){
     const tags=s.q.cat?' 🐈×2':(s.q.auction?' 🔨':'');
-    h+='<div class="card"><div class="st">'+esc(s.q.theme)+' — <b>'+s.q.value+'</b>'+tags+'</div>';
+    h+='<div class="card"><div class="st">'+esc(s.q.theme)+(s.q.value?' — <b>'+s.q.value+'</b>':'')+tags+'</div>';
     if(s.phase==='reveal'&&s.q.showAns){
       h+='<div class="qtext">'+esc(s.q.text)+'</div><div class="ans">Ответ: <b>'+esc(s.q.ans)+'</b></div>';
     } else {
@@ -118,18 +335,21 @@ function render(s){
       } else {
         h+='<button class="buzzbtn" onclick="send({type:\'buzz\'})" '+(s.open&&!s.tried.includes(myId)?'':'disabled')+'>ОТВЕЧАЮ!</button>';
       }
-      if(s.timeLeft>0)h+='<div class="st">⏱ '+s.timeLeft+' сек</div>';
+      if(s.timeLeft>0)h+=timerHtml(s.timeLeft,s.timeMax);
     }
     if(s.phase==='read')h+='<div class="st">Ведущий читает вопрос…</div>';
     if(s.tried.includes(myId)&&s.phase==='buzz')h+='<div class="st" style="color:#ff5252">Вы уже пробовали ответить на этот вопрос</div>';
     h+='</div>';
   }
   $('#main').innerHTML=h;
+  for(const k in saved){const el=document.getElementById(k);if(el)el.value=saved[k]}
+}
+function timerHtml(left,max){
+  if(!left||left<=0)return '';
+  const pct=max>0?Math.max(0,Math.min(100,left/max*100)):0;
+  return '<div class="tbar"><div class="tfill'+(left<=5?' low':'')+'" style="width:'+pct+'%"></div></div><div class="st">⏱ '+left+' сек</div>';
 }
 function submitAns(){const v=$('#ans')?$('#ans').value:'';if(v.trim())send({type:'answer',text:v.trim()})}
-window.addEventListener('load',()=>{
-  if(typeof Peer==='undefined'){renderJoin('Не загрузилась библиотека PeerJS. Проверьте интернет и обновите страницу');return}
-  renderJoin();
-});
+window.addEventListener('load',()=>{renderJoin()});
 </script>
 </body></html>
