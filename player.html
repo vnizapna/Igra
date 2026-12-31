@@ -48,7 +48,7 @@ function renderJoin(err){
     '<button class="primary" onclick="join()">Подключиться</button>'+
     '<div class="st">Имя и код вам скажет ведущий (или отсканируйте QR-код с экрана игры).</div></div>';
 }
-/* ---------- сеть: Trystero (распределённая сеть Nostr) + запасной PeerJS ---------- */
+/* ---------- сеть: Trystero (брокеры MQTT, запас — Nostr) + резерв PeerJS ---------- */
 const NET_APP='ihnyaya-igra-v2';
 const RTC_CFG={iceServers:[
  {urls:'stun:stun.l.google.com:19302'},
@@ -56,26 +56,65 @@ const RTC_CFG={iceServers:[
  {urls:'stun:stun.cloudflare.com:3478'},
  {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
 ]};
-const TRY_CDNS=[
- 'https://unpkg.com/trystero@0.21.3/dist/trystero-nostr.min.js',
- 'https://cdn.jsdelivr.net/npm/trystero@0.21.3/dist/trystero-nostr.min.js',
- 'https://unpkg.com/trystero/dist/trystero-nostr.min.js',
- 'https://cdn.jsdelivr.net/npm/trystero/dist/trystero-nostr.min.js'
-];
-let tryLoadPromise=null;
+const TRY_V='0.21.3';
+const CDNS={
+ mqtt:[
+  'https://cdn.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
+  'https://fastly.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
+  'https://gcore.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
+  'https://testingcf.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js',
+  'https://unpkg.com/trystero@'+TRY_V+'/dist/trystero-mqtt.min.js'],
+ nostr:[
+  'https://cdn.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-nostr.min.js',
+  'https://fastly.jsdelivr.net/npm/trystero@'+TRY_V+'/dist/trystero-nostr.min.js',
+  'https://unpkg.com/trystero@'+TRY_V+'/dist/trystero-nostr.min.js']
+};
+let tryKind='',tryLoadPromise=null;
+function tryLoadList(list){
+  return new Promise(res=>{
+    (function next(i){
+      if(i>=list.length)return res(false);
+      const s=document.createElement('script');
+      s.src=list[i];
+      s.onload=()=>{if(window.trystero&&window.trystero.joinRoom)res(true);else{s.remove();next(i+1)}};
+      s.onerror=()=>{s.remove();next(i+1)};
+      document.head.appendChild(s);
+    })(0);
+  });
+}
 function loadTrystero(){
   if(window.trystero&&window.trystero.joinRoom)return Promise.resolve(true);
   if(tryLoadPromise)return tryLoadPromise;
-  tryLoadPromise=new Promise(async res=>{
-    for(let i=0;i<TRY_CDNS.length;i++){
-      try{
-        await new Promise((ok,fail)=>{const s=document.createElement('script');s.src=TRY_CDNS[i];s.onload=ok;s.onerror=()=>{s.remove();fail()};document.head.appendChild(s)});
-        if(window.trystero&&window.trystero.joinRoom)return res(true);
-      }catch(e){}
+  tryLoadPromise=(async()=>{
+    const pref=(typeof sessionStorage!=='undefined')?sessionStorage.getItem('ig_trykind'):null;
+    const order=pref==='nostr'?['nostr','mqtt']:['mqtt','nostr'];
+    for(const k of order){
+      if(await tryLoadList(CDNS[k])){tryKind=k;return true}
     }
-    res(false);
-  });
+    return false;
+  })();
   return tryLoadPromise;
+}
+function loadPeerJS(){
+  if(window.Peer)return Promise.resolve(true);
+  return new Promise(res=>{
+    const urls=['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js',
+      'https://fastly.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js',
+      'https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'];
+    (function next(i){
+      if(i>=urls.length)return res(false);
+      const s=document.createElement('script');s.src=urls[i];
+      s.onload=()=>res(!!window.Peer);s.onerror=()=>{s.remove();next(i+1)};
+      document.head.appendChild(s);
+    })(0);
+  });
+}
+function showNetWarn(){
+  if(document.getElementById('netwarn'))return;
+  const d=document.createElement('div');d.id='netwarn';
+  d.style.cssText='position:fixed;left:8px;right:8px;bottom:8px;background:#4a2c00;color:#ffd54a;padding:8px 12px;border-radius:8px;font-size:14px;z-index:99';
+  d.textContent='Каналы связи не отвечают. Обновите страницу (Ctrl+F5), отключите блокировщик рекламы или попробуйте мобильный интернет.';
+  document.body.appendChild(d);
 }
 function mkAction(room,ns){
   const a=room.makeAction(ns);
@@ -94,13 +133,17 @@ function join(attempt){
   $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd)+'… (попытка '+attempt+' из 3)</div>';
   loadTrystero().then(ok=>{
     if(ok){
-      try{tryJoin(nm,cd)}catch(e){console.error(e);joinPeer(nm,cd,attempt)}
+      try{tryJoin(nm,cd,1)}catch(e){console.error(e);joinPeer(nm,cd,attempt)}
       return;
     }
-    joinPeer(nm,cd,attempt);
+    loadPeerJS().then(ok2=>{
+      if(!ok2){renderJoin('Не удалось загрузить сетевой модуль. Отключите блокировщик рекламы или проверьте интернет.');return}
+      joinPeer(nm,cd,attempt);
+    });
   });
 }
-function tryJoin(nm,cd){
+function tryJoin(nm,cd,stage){
+  stage=stage||1;
   const T=window.trystero;
   netMode='try';
   if(T&&T.selfId)myId=T.selfId;
@@ -122,12 +165,22 @@ function tryJoin(nm,cd){
   setTimeout(()=>{
     if(!tryGotState){
       clearInterval(ji);
+      if(stage===1&&tryKind==='mqtt'){
+        try{if(tryRoom&&tryRoom.leave)tryRoom.leave()}catch(e){}
+        tryRoom=null;trySend=null;tryGotState=false;
+        $('#main').innerHTML='<div class="card st">Первый канал молчит, пробуем запасную сеть…</div>';
+        tryLoadList(CDNS.nostr).then(ok=>{
+          if(ok){tryKind='nostr';tryJoin(nm,cd,2)}else joinPeer(nm,cd,1);
+        });
+        return;
+      }
       $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Комната '+esc(cd)+' не отвечает. Возможно, ведущий ещё не открыл свой экран или код неверный.</div><button class="primary" onclick="location.reload()">Попробовать ещё раз</button></div>';
     }
   },15000);
 }
 function joinPeer(nm,cd,attempt){
   attempt=attempt||1;
+  if(!window.Peer){loadPeerJS().then(ok=>{if(!ok){renderJoin('Не удалось загрузить библиотеку связи. Проверьте интернет.');return}joinPeer(nm,cd,attempt)});return}
   if(!cd){renderJoin('Введите код комнаты');return}
   try{peer=new Peer({debug:0})}catch(e){renderJoin('Нет библиотеки PeerJS — проверьте интернет');return}
   peer.on('open',id=>{
