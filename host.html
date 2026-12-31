@@ -80,6 +80,7 @@ label{display:block;margin:12px 0 4px;color:var(--acc2);font-size:15px}
 const VALS=[100,200,300,400,500,600];
 const CAT_CHANCE=0.12, AUC_CHANCE=0.12;
 let peer=null, conns=new Map(), players=new Map(), order=[];
+let netMode='',tryRoom=null,trySend=null;
 let phase='lobby', chooser=null, q=null, tried=new Set(), buzzes=[], answering=null;
 let bids=new Map(), bidOrder=[], used=new Map(), speedDone=false, speedQ=null;
 let timeLeft=0, timeMax=20, tick=null, needAllBid=true, chosenCell=null;
@@ -161,15 +162,77 @@ function resumeGame(){
   broadcast();
 }
 
-/* ---------- сеть ---------- */
+/* ---------- сеть: Trystero (распределённая сеть Nostr) + запасной PeerJS ---------- */
+const NET_APP='ihnyaya-igra-v2';
+const RTC_CFG={iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},
+ {urls:'stun:stun1.l.google.com:19302'},
+ {urls:'stun:stun.cloudflare.com:3478'},
+ {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
+]};
+const TRY_CDNS=[
+ 'https://unpkg.com/trystero@0.21.3/dist/trystero-nostr.min.js',
+ 'https://cdn.jsdelivr.net/npm/trystero@0.21.3/dist/trystero-nostr.min.js',
+ 'https://unpkg.com/trystero/dist/trystero-nostr.min.js',
+ 'https://cdn.jsdelivr.net/npm/trystero/dist/trystero-nostr.min.js'
+];
+let tryLoadPromise=null;
+function loadTrystero(){
+  if(window.trystero&&window.trystero.joinRoom)return Promise.resolve(true);
+  if(tryLoadPromise)return tryLoadPromise;
+  tryLoadPromise=new Promise(async res=>{
+    for(let i=0;i<TRY_CDNS.length;i++){
+      try{
+        await new Promise((ok,fail)=>{const s=document.createElement('script');s.src=TRY_CDNS[i];s.onload=ok;s.onerror=()=>{s.remove();fail()};document.head.appendChild(s)});
+        if(window.trystero&&window.trystero.joinRoom)return res(true);
+      }catch(e){}
+    }
+    res(false);
+  });
+  return tryLoadPromise;
+}
+function mkAction(room,ns){
+  const a=room.makeAction(ns);
+  if(Array.isArray(a))return{send:(d,t)=>a[0](d,t||null),onMsg:f=>a[1]((d,from)=>f(d,from))};
+  return{send:(d,t)=>{t?a.send(d,{target:t}):a.send(d)},onMsg:f=>{a.onMessage=(d,info)=>{let p=null;if(info&&(typeof info==='object')&&info.peerId)p=info.peerId;else if(typeof info==='string')p=info;f(d,p)}}};
+}
+function roomEvents(room,onJoin,onLeave){
+  if(typeof room.onPeerJoin==='function')room.onPeerJoin(onJoin);else room.onPeerJoin=onJoin;
+  if(typeof room.onPeerLeave==='function')room.onPeerLeave(onLeave);else room.onPeerLeave=onLeave;
+}
+function startTryHost(){
+  const code=Math.random().toString(36).slice(2,6).toUpperCase();
+  const {joinRoom}=window.trystero;
+  netMode='try';
+  tryRoom=joinRoom({appId:NET_APP,password:'ihnyaya',rtcConfig:RTC_CFG},'room-'+code);
+  const a=mkAction(tryRoom,'m');
+  trySend=a.send;
+  a.onMsg((m,from)=>onMsg({peer:from},m));
+  roomEvents(tryRoom,
+    id=>{if(!conns.has(id))broadcast()},
+    id=>{conns.delete(id);broadcast()});
+  $('#roomcode').textContent=code;
+  renderLobby(code);
+  setInterval(()=>{if(phase==='lobby')broadcast()},3000);
+}
 function startHost(attempt){
+  attempt=attempt||1;
+  loadTrystero().then(ok=>{
+    if(ok){
+      try{startTryHost()}catch(e){console.error(e);startPeerHost(attempt)}
+      return;
+    }
+    startPeerHost(attempt);
+  });
+}
+function startPeerHost(attempt){
   attempt=attempt||1;
   const code=Math.random().toString(36).slice(2,6).toUpperCase();
   try{peer=new Peer('svyaz-quiz-'+code,{debug:0})}catch(e){alert('Не удалось загрузить библиотеку PeerJS. Проверьте интернет.');return}
   peer.on('open',()=>{ $('#roomcode').textContent=code; renderLobby(code); });
   peer.on('error',e=>{
     const t=(e&&e.type)?(''+e.type):(''+e);
-    if(t.indexOf('taken')>-1){peer.destroy();startHost();return}
+    if(t.indexOf('taken')>-1){peer.destroy();startPeerHost();return}
     if(t==='network'||t==='server-error'){
       if(attempt>=5){
         $('#roomcode').textContent='—';
@@ -183,7 +246,7 @@ function startHost(attempt){
         $('#roomcode').textContent='…';
         $('#main').innerHTML='<div class="card"><div class="big">📡 Связь с сетью игр нестабильна</div>'+
           '<div class="st">Попытка '+attempt+' из 5 — переподключаемся через 4 секунды…</div></div>';
-        setTimeout(()=>{try{peer.destroy()}catch(x){} startHost(attempt+1)},4000);
+        setTimeout(()=>{try{peer.destroy()}catch(x){} startPeerHost(attempt+1)},4000);
       }
       return;
     }
@@ -195,8 +258,8 @@ function startHost(attempt){
     c.on('close',()=>{conns.delete(c.peer);broadcast()});
   });
 }
-function sendTo(id,m){const c=conns.get(id);if(c&&c.open)c.send(m)}
-function broadcast(){const s=snapshot();conns.forEach(c=>{if(c.open)c.send({type:'state',s:s})});render()}
+function sendTo(id,m){if(netMode==='try'){if(trySend)trySend(m,id);return}const c=conns.get(id);if(c&&c.open)c.send(m)}
+function broadcast(){const s=snapshot();if(netMode==='try'){if(trySend)trySend({type:'state',s:s});render();return}conns.forEach(c=>{if(c.open)c.send({type:'state',s:s})});render()}
 
 function snapshot(){
   const ps=[...players.entries()].map(([id,p])=>({id:id,name:p.name,score:p.score,online:conns.has(id)}));
@@ -229,6 +292,7 @@ function onMsg(c,m){
       order.push(c.peer);
     }
     conns.set(c.peer,c);
+    sendTo(c.peer,{type:'you',id:c.peer});
     beep(1,660);
     broadcast();
   }
@@ -599,7 +663,6 @@ function boardHtml(){
 }
 function pickCell(i,j){ if(phase!=='select')return; startQuestion(i,j); }
 
-window.addEventListener('load',()=>{ if(typeof Peer==='undefined')$('#roomcode').textContent='нет сети'; });
 startHost();
 </script>
 </body></html>

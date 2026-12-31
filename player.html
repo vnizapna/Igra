@@ -34,12 +34,13 @@ button.primary{background:#ffd54a;color:#222;font-weight:bold}
 <h2 id="ttl">🎮 Ихняя игра</h2>
 <div id="main"></div>
 <script>
-let peer=null,conn=null,myId=null,lastState=null;
+let peer=null,conn=null,myId=null,lastState=null,hostId=null;
+let netMode='',tryRoom=null,trySend=null,tryGotState=false;
+let hash=location.hash.replace('#','').trim();
 const $=s=>document.querySelector(s);
 function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
 
 function renderJoin(err){
-  const hash=location.hash.replace('#','');
   $('#main').innerHTML='<div class="card">'+
     (err?'<div class="st" style="color:#ff5252">'+esc(err)+'</div>':'')+
     '<label>Ваше имя</label><input id="nm" maxlength="15" placeholder="Имя">'+
@@ -47,13 +48,87 @@ function renderJoin(err){
     '<button class="primary" onclick="join()">Подключиться</button>'+
     '<div class="st">Имя и код вам скажет ведущий (или отсканируйте QR-код с экрана игры).</div></div>';
 }
-let joinTries=0;
+/* ---------- сеть: Trystero (распределённая сеть Nostr) + запасной PeerJS ---------- */
+const NET_APP='ihnyaya-igra-v2';
+const RTC_CFG={iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},
+ {urls:'stun:stun1.l.google.com:19302'},
+ {urls:'stun:stun.cloudflare.com:3478'},
+ {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turn:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}
+]};
+const TRY_CDNS=[
+ 'https://unpkg.com/trystero@0.21.3/dist/trystero-nostr.min.js',
+ 'https://cdn.jsdelivr.net/npm/trystero@0.21.3/dist/trystero-nostr.min.js',
+ 'https://unpkg.com/trystero/dist/trystero-nostr.min.js',
+ 'https://cdn.jsdelivr.net/npm/trystero/dist/trystero-nostr.min.js'
+];
+let tryLoadPromise=null;
+function loadTrystero(){
+  if(window.trystero&&window.trystero.joinRoom)return Promise.resolve(true);
+  if(tryLoadPromise)return tryLoadPromise;
+  tryLoadPromise=new Promise(async res=>{
+    for(let i=0;i<TRY_CDNS.length;i++){
+      try{
+        await new Promise((ok,fail)=>{const s=document.createElement('script');s.src=TRY_CDNS[i];s.onload=ok;s.onerror=()=>{s.remove();fail()};document.head.appendChild(s)});
+        if(window.trystero&&window.trystero.joinRoom)return res(true);
+      }catch(e){}
+    }
+    res(false);
+  });
+  return tryLoadPromise;
+}
+function mkAction(room,ns){
+  const a=room.makeAction(ns);
+  if(Array.isArray(a))return{send:(d,t)=>a[0](d,t||null),onMsg:f=>a[1]((d,from)=>f(d,from))};
+  return{send:(d,t)=>{t?a.send(d,{target:t}):a.send(d)},onMsg:f=>{a.onMessage=(d,info)=>{let p=null;if(info&&(typeof info==='object')&&info.peerId)p=info.peerId;else if(typeof info==='string')p=info;f(d,p)}}};
+}
+function roomEvents(room,onJoin,onLeave){
+  if(typeof room.onPeerJoin==='function')room.onPeerJoin(onJoin);else room.onPeerJoin=onJoin;
+  if(typeof room.onPeerLeave==='function')room.onPeerLeave(onLeave);else room.onPeerLeave=onLeave;
+}
 function join(attempt){
   attempt=attempt||1;
   const nm=($('#nm')?$('#nm').value:'').trim().slice(0,15);
-  const cd=(hash||'').trim().toUpperCase();
+  const cd=($('#cd')?$('#cd').value.trim():(hash||'')).toUpperCase();
   if(!cd){renderJoin('Введите код комнаты');return}
-  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd+'')+'… (попытка '+attempt+' из 3)</div>';
+  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd)+'… (попытка '+attempt+' из 3)</div>';
+  loadTrystero().then(ok=>{
+    if(ok){
+      try{tryJoin(nm,cd)}catch(e){console.error(e);joinPeer(nm,cd,attempt)}
+      return;
+    }
+    joinPeer(nm,cd,attempt);
+  });
+}
+function tryJoin(nm,cd){
+  const T=window.trystero;
+  netMode='try';
+  if(T&&T.selfId)myId=T.selfId;
+  tryRoom=T.joinRoom({appId:NET_APP,password:'ihnyaya',rtcConfig:RTC_CFG},'room-'+cd);
+  const a=mkAction(tryRoom,'m');
+  trySend=a.send;
+  tryGotState=false;
+  a.onMsg((m,from)=>onData(m,from));
+  roomEvents(tryRoom,
+    id=>{if(!tryGotState)trySend({type:'join',name:nm})},
+    id=>{ if(hostId&&id===hostId){
+      $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Связь с ведущим потеряна. Обновите страницу и войдите в комнату ещё раз.</div><button class="primary" onclick="location.reload()">Обновить</button></div>';
+    }});
+  const ji=setInterval(()=>{
+    if(tryGotState||!tryRoom){clearInterval(ji);return}
+    trySend({type:'join',name:nm});
+  },2500);
+  $('#main').innerHTML='<div class="card st">Подключаемся к комнате '+esc(cd)+'…</div>';
+  setTimeout(()=>{
+    if(!tryGotState){
+      clearInterval(ji);
+      $('#main').innerHTML='<div class="card"><div class="st" style="color:#ff5252">Комната '+esc(cd)+' не отвечает. Возможно, ведущий ещё не открыл свой экран или код неверный.</div><button class="primary" onclick="location.reload()">Попробовать ещё раз</button></div>';
+    }
+  },15000);
+}
+function joinPeer(nm,cd,attempt){
+  attempt=attempt||1;
+  if(!cd){renderJoin('Введите код комнаты');return}
   try{peer=new Peer({debug:0})}catch(e){renderJoin('Нет библиотеки PeerJS — проверьте интернет');return}
   peer.on('open',id=>{
     myId=id;
@@ -62,7 +137,7 @@ function join(attempt){
     conn.on('data',onData);
     conn.on('close',()=>{renderJoin('Соединение потеряно. Обновите страницу и введите код ещё раз')});
     setTimeout(()=>{if(!conn||!conn.open){
-      if(attempt<3){try{peer.destroy()}catch(x){} setTimeout(()=>join(attempt+1),3000);}
+      if(attempt<3){try{peer.destroy()}catch(x){} setTimeout(()=>joinPeer(nm,cd,attempt+1),3000);}
       else renderJoin('Не удалось подключиться. Проверьте код комнаты и интернет. Если повторяется — сетевые игры на вашей сети блокируются: попробуйте мобильный интернет');
     }},8000);
   });
@@ -70,17 +145,20 @@ function join(attempt){
     const t=(e&&e.type)?(''+e.type):(''+e);
     if(t==='peer-unavailable'){renderJoin('Комната с кодом '+esc(cd)+' не найдена. Проверьте код — ведущий должен открыть свой экран');return}
     if((t==='network'||t==='server-error')&&attempt<3){
-      try{peer.destroy()}catch(x){} setTimeout(()=>join(attempt+1),3000); return;
+      try{peer.destroy()}catch(x){} setTimeout(()=>joinPeer(nm,cd,attempt+1),3000); return;
     }
     renderJoin('Ошибка соединения: код комнаты неверный или нет интернета');
   });
 }
-function onData(m){
+
+function onData(m,from){
   if(!m)return;
   if(m.type==='full'){renderJoin('В комнате уже 15 игроков — больше нельзя');return}
-  if(m.type==='state'){lastState=m.s;render(m.s)}
+  if(m.type==='you'){if(m.id)myId=m.id;if(lastState)render(lastState);return}
+  if(m.type==='state'){lastState=m.s;tryGotState=true;if(!hostId&&from)hostId=from;render(m.s)}
 }
-function send(m){if(conn&&conn.open)conn.send(m)}
+
+function send(m){if(netMode==='try'){if(trySend)trySend(m);return}if(conn&&conn.open)conn.send(m)}
 
 function render(s){
   if(s.paused){
@@ -186,9 +264,6 @@ function timerHtml(left,max){
   return '<div class="tbar"><div class="tfill'+(left<=5?' low':'')+'" style="width:'+pct+'%"></div></div><div class="st">⏱ '+left+' сек</div>';
 }
 function submitAns(){const v=$('#ans')?$('#ans').value:'';if(v.trim())send({type:'answer',text:v.trim()})}
-window.addEventListener('load',()=>{
-  if(typeof Peer==='undefined'){renderJoin('Не загрузилась библиотека PeerJS. Проверьте интернет и обновите страницу');return}
-  renderJoin();
-});
+window.addEventListener('load',()=>{renderJoin()});
 </script>
 </body></html>
